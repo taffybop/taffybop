@@ -15,6 +15,8 @@ const fixedFiles = [
   "index.html", "404.html", "_redirects", "robots.txt", "icon.svg", "og-knowledge.svg",
   "pdf.worker.min.mjs", "studio/index.html", "privacy/index.html", "parse/index.html",
   "extract/index.html", "knowledge/index.html", "documents/index.html", "legacy/index.html",
+  "templates/index.html", "account/index.html", "usage/index.html",
+  "sign-in/index.html", "sign-up/index.html",
   "static-api-config.json", "samples/customer-support-handbook.pdf",
 ];
 

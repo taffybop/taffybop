@@ -14,6 +14,8 @@ from fastapi.responses import Response
 
 _PUBLIC_FILES = {
     "/": ("index.html", "text/html"),
+    "/sign-in": ("sign-in/index.html", "text/html"),
+    "/sign-up": ("sign-up/index.html", "text/html"),
     "/studio": ("studio/index.html", "text/html"),
     "/documents": ("documents/index.html", "text/html"),
     "/legacy": ("legacy/index.html", "text/html"),
@@ -21,6 +23,9 @@ _PUBLIC_FILES = {
     "/privacy": ("privacy/index.html", "text/html"),
     "/parse": ("parse/index.html", "text/html"),
     "/extract": ("extract/index.html", "text/html"),
+    "/templates": ("templates/index.html", "text/html"),
+    "/account": ("account/index.html", "text/html"),
+    "/usage": ("usage/index.html", "text/html"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
     "/pdf.worker.min.mjs": ("pdf.worker.min.mjs", "text/javascript"),
     "/og-knowledge.svg": ("og-knowledge.svg", "image/svg+xml"),

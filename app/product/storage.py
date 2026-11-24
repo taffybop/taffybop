@@ -8,12 +8,14 @@ Only server-generated UUIDs are accepted; filenames never come from uploads.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import os
 from pathlib import Path
 import re
 import stat
-from typing import Iterator
+from typing import Iterator, Protocol
 from uuid import UUID, uuid4
 
 
@@ -36,6 +38,27 @@ class ArtifactNotFoundError(ArtifactStorageError):
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+@dataclass(frozen=True)
+class StoredArtifact:
+    artifact_id: UUID
+    modified_at: datetime
+
+
+class ArtifactStore(Protocol):
+    """Private byte storage; ownership remains enforced by repositories."""
+
+    @property
+    def local_root(self) -> Path | None: ...
+
+    def put(self, artifact_id: UUID, data: bytes) -> None: ...
+
+    def get(self, artifact_id: UUID, *, sha256: str, size_bytes: int) -> bytes: ...
+
+    def delete(self, artifact_id: UUID) -> bool: ...
+
+    def check_ready(self) -> None: ...
+
+
 class LocalArtifactStore:
     """Write-once objects in a dedicated owner-private directory.
 
@@ -50,6 +73,14 @@ class LocalArtifactStore:
     def __init__(self, root: Path):
         self.root = Path(root).absolute()
         with self._directory(create=True):
+            pass
+
+    @property
+    def local_root(self) -> Path:
+        return self.root
+
+    def check_ready(self) -> None:
+        with self._directory():
             pass
 
     @staticmethod
@@ -156,3 +187,21 @@ class LocalArtifactStore:
             raise ValueError("size_bytes must be a nonnegative integer")
         with self._directory() as directory:
             return self._read(directory, name, sha256=sha256, size_bytes=size_bytes)
+
+    def delete(self, artifact_id: UUID) -> bool:
+        """Idempotently remove a regular object, without following any symlink.
+
+        Trusted retention callers must first revoke access and establish that no
+        active provider/extraction job needs these bytes. This is not an API.
+        """
+        name = self._name(artifact_id)
+        with self._directory() as directory:
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            if not stat.S_ISREG(info.st_mode):
+                raise ArtifactStorageError("artifact must be a regular file")
+            os.unlink(name, dir_fd=directory)
+            os.fsync(directory)
+            return True

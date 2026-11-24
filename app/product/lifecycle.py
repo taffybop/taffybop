@@ -13,7 +13,12 @@ import re
 from uuid import UUID, uuid4
 
 from app.product.allowance import AllowanceError, TestAllowance, registered_allowance, reserve_allowance, validated_allowance
+from app.product.parse_qualification import (
+    QualificationAuthorization, QualificationError, registered_qualification,
+    reserve_parse_qualification, validated_qualification,
+)
 from app.product.contracts import Artifact, Job, ParseResult, PublicError, Usage
+from app.product.quotas import settle_parse
 from app.product.repository import ProductRepository, PersistenceConflict, ResourceNotFound, _json, _owner, _reject_json_constant
 
 
@@ -32,13 +37,20 @@ class Claim:
 
 class WorkerRepository:
     def __init__(self, repository: ProductRepository, *, lease_seconds: int = 180,
-                 allowance: TestAllowance | None = None):
+                 allowance: TestAllowance | None = None,
+                 qualification: QualificationAuthorization | None = None, synthetic_for_mock: bool = False):
         if type(lease_seconds) is not int or not 1 <= lease_seconds <= 3600:
             raise ValueError("Invalid lease duration")
         self.repository = repository
         self.database = repository.database
         self.lease_seconds = lease_seconds
+        self.synthetic_for_mock = synthetic_for_mock
         self.allowance = validated_allowance(allowance) if allowance is not None else None
+        self.qualification = validated_qualification(qualification) if qualification is not None else None
+        if self.allowance is not None and self.qualification is not None:
+            raise QualificationError()
+        if self.qualification is not None and not repository.enforce_customer_quotas:
+            raise QualificationError()
 
     @staticmethod
     def _serialize(conn):
@@ -53,6 +65,7 @@ class WorkerRepository:
     def _update_job(conn, job):
         conn.execute("UPDATE product.jobs SET payload=%s,result_id=%s,raw_artifact_id=%s WHERE id=%s",
                      (_json(job), job.result_id, job.raw_response.id if job.raw_response else None, job.id))
+        settle_parse(conn, job)
 
     @staticmethod
     def _now():
@@ -60,6 +73,13 @@ class WorkerRepository:
 
     def _allowance_domain(self, conn, job_id):
         reservation = conn.execute("SELECT allowance_id FROM product.test_allowance_reservations WHERE job_id=%s", (job_id,)).fetchone()
+        qualified = conn.execute("SELECT qualification_id FROM product.parse_qualification_reservations WHERE job_id=%s", (job_id,)).fetchone()
+        if self.qualification is not None:
+            registered_qualification(conn, self.qualification)
+            if reservation is not None or qualified is None or qualified["qualification_id"] != self.qualification.id:
+                raise QualificationError()
+        elif qualified is not None:
+            raise QualificationError()
         if self.allowance is None:
             if reservation is not None:
                 raise AllowanceError()
@@ -68,12 +88,41 @@ class WorkerRepository:
             if reservation is None or reservation["allowance_id"] != self.allowance.id:
                 raise AllowanceError()
 
+    def _cancel_unavailable_queued(self, conn):
+        """Bounded local cleanup; revoked sources cannot strand queue credits.
+
+        A queued job with no execution is known not to have reached a provider.
+        Accepted/submitting/uncertain work is deliberately excluded and retains
+        its capacity and reservation until its existing lifecycle resolves.
+        """
+        allowed, parameters = "", ()
+        if self.allowance is not None:
+            allowed = " AND j.id=ANY(%s::uuid[]) AND j.payload->'settings'=%s"
+            parameters = (list(self.allowance.job_ids), _json(self.allowance.settings))
+        elif self.qualification is not None:
+            allowed = " AND j.id=ANY(%s::uuid[]) AND j.payload->'settings'=%s AND j.owner_key=%s"
+            parameters = (list(self.qualification.job_ids), _json(self.qualification.settings), self.qualification.owner_key)
+        rows = conn.execute("""SELECT j.id,j.payload FROM product.jobs j JOIN product.documents d
+            ON d.id=j.document_id WHERE j.payload->>'status'='queued'
+            AND (d.state<>'active' OR d.expires_at<=clock_timestamp())
+            AND NOT EXISTS (SELECT 1 FROM product.worker_executions e WHERE e.job_id=j.id)
+            """ + allowed + " ORDER BY j.payload->>'created_at',j.id LIMIT 100 FOR UPDATE OF d,j", parameters).fetchall()
+        for row in rows:
+            job = Job.model_validate(row["payload"])
+            now = max(self._now(), job.updated_at)
+            self._update_job(conn, Job.model_validate({**job.model_dump(), "status": "cancelled",
+                "updated_at": now, "finished_at": now, "cancellation_confirmed": True,
+                "cancellation_requested_at": job.cancellation_requested_at or now}))
+
     def claim(self) -> Claim | None:
         """Commit submission intent before returning a new job; resume only IDs."""
         with self.database.connect() as conn:
             self._serialize(conn)
             if self.allowance is not None:
                 registered_allowance(conn, self.allowance)
+            if self.qualification is not None:
+                registered_qualification(conn, self.qualification)
+            self._cancel_unavailable_queued(conn)
             active = conn.execute("SELECT * FROM product.worker_executions WHERE capacity_slot=1 FOR UPDATE").fetchone()
             if active:
                 # Expiry/exhaustion never blocks recovery, but an execution may
@@ -104,14 +153,34 @@ class WorkerRepository:
             if self.allowance is not None:
                 allowed = " AND j.id = ANY(%s::uuid[]) AND j.payload->'settings'=%s"
                 parameters = (list(self.allowance.job_ids), _json(self.allowance.settings))
+            elif self.qualification is not None:
+                allowed = " AND j.id=ANY(%s::uuid[]) AND j.payload->'settings'=%s AND j.owner_key=%s"
+                parameters = (list(self.qualification.job_ids), _json(self.qualification.settings), self.qualification.owner_key)
+            if self.qualification is None:
+                # A registered live scope cannot be consumed by an ungoverned
+                # or simulated runner, even before its first reservation.
+                allowed += " AND NOT EXISTS (SELECT 1 FROM product.parse_qualifications p WHERE p.payload->'job_ids' @> jsonb_build_array(j.id::text))"
+            if self.repository.enforce_customer_quotas:
+                allowed += " AND EXISTS (SELECT 1 FROM product.quota_reservations q WHERE q.job_id=j.id)"
+            # Least-recently-served owner first, then FIFO within that owner's
+            # queue. Durable admission history survives worker/process restarts;
+            # another owner's backlog cannot monopolize the single account slot.
             row = conn.execute("""SELECT j.id,j.owner_key FROM product.jobs j JOIN product.documents d
-                ON d.id=j.document_id WHERE j.payload->>'status'='queued' AND d.state='active'
+                ON d.id=j.document_id LEFT JOIN (
+                    SELECT previous.owner_key,max(e.admitted_at) AS last_admitted
+                    FROM product.worker_executions e JOIN product.jobs previous ON previous.id=e.job_id
+                    GROUP BY previous.owner_key
+                ) served ON served.owner_key=j.owner_key
+                WHERE j.payload->>'status'='queued' AND d.state='active'
                 AND (d.expires_at IS NULL OR d.expires_at > clock_timestamp())
-                """ + allowed + " ORDER BY j.payload->>'created_at',j.id LIMIT 1 FOR UPDATE OF d,j", parameters).fetchone()
+                """ + allowed + " ORDER BY served.last_admitted NULLS FIRST,j.payload->>'created_at',j.id LIMIT 1 FOR UPDATE OF d,j", parameters).fetchone()
             if row is None:
                 return None
             _, job = self._job(conn, row["id"])
             if self.allowance is not None and not reserve_allowance(conn, self.allowance, job):
+                return None
+            if self.qualification is not None and not reserve_parse_qualification(conn, self.qualification, job, row["owner_key"],
+                    synthetic_for_mock=self.synthetic_for_mock):
                 return None
             token = uuid4()
             now = max(self._now(), job.updated_at)
@@ -139,6 +208,68 @@ class WorkerRepository:
             document = self.repository._document_model(self.repository._document(conn, claim.owner, job.document_id, lock=True))
             data = self.repository.storage.get(document.source.id, sha256=document.source.sha256, size_bytes=document.source.size_bytes)
             return document, data
+
+    def submission_binding(self, claim, document, data):
+        """Capture exact pre-POST identity while the original claim is current."""
+        from app.product.submission_journal import SubmissionBinding, canonical
+        if self.qualification is None or sha256(data).hexdigest() != document.source.sha256 or len(data) != document.source.size_bytes:
+            raise QualificationError()
+        with self.database.connect() as conn:
+            _, row, job = self._fenced(conn, claim)
+            if job.status != "submitting" or document.id != job.document_id:
+                raise PersistenceConflict("Only the current submission can be bound")
+            request = {"source_sha256": document.source.sha256, "source_size_bytes": document.source.size_bytes,
+                       "media_type": document.source.media_type, "display_name": document.display_name,
+                       "settings": job.settings.model_dump(mode="json")}
+            if getattr(self.qualification, "disable_cache", None) is True:
+                request["disable_cache"] = True
+            return SubmissionBinding(job_id=job.id, document_id=job.document_id, owner_key=row["owner_key"],
+                claim_token=claim.token, qualification_id=self.qualification.id,
+                credential_sha256=self.qualification.credential_sha256, account_reference=self.qualification.account_reference,
+                request_sha256=sha256(canonical(request)).hexdigest(), **request)
+
+    def recover_submission_receipt(self, receipt):
+        """Attach only a durably recorded response; no POST or capacity release."""
+        from app.product.submission_journal import SubmissionReceipt
+        receipt = SubmissionReceipt.model_validate(receipt.model_dump(mode="json"))
+        binding = receipt.binding
+        if (self.qualification is None or binding.qualification_id != self.qualification.id
+                or binding.job_id not in self.qualification.job_ids or binding.owner_key != self.qualification.owner_key
+                or binding.settings != self.qualification.settings
+                or binding.disable_cache != getattr(self.qualification, "disable_cache", None)
+                or binding.credential_sha256 != self.qualification.credential_sha256
+                or binding.account_reference != self.qualification.account_reference):
+            raise QualificationError()
+        with self.database.connect() as conn:
+            self._serialize(conn)
+            self._allowance_domain(conn, binding.job_id)
+            execution = conn.execute("SELECT * FROM product.worker_executions WHERE job_id=%s FOR UPDATE", (binding.job_id,)).fetchone()
+            row, job = self._job(conn, binding.job_id)
+            source = conn.execute("""SELECT d.id,d.owner_key,d.display_name,a.sha256,a.size_bytes,a.media_type
+                FROM product.documents d JOIN product.artifacts a ON (a.owner_key,a.id)=(d.owner_key,d.source_artifact_id)
+                WHERE d.id=%s""", (job.document_id,)).fetchone()
+            if (execution is None or source is None or source["id"] != binding.document_id
+                    or source["owner_key"] != binding.owner_key or row["owner_key"] != binding.owner_key
+                    or source["display_name"] != binding.display_name or source["sha256"] != binding.source_sha256
+                    or source["size_bytes"] != binding.source_size_bytes or source["media_type"] != binding.media_type
+                    or job.settings != binding.settings):
+                raise PersistenceConflict("Accepted submission receipt does not match its source")
+            if execution["provider_job_id"] is not None:
+                if execution["provider_job_id"] != receipt.provider_job_id:
+                    raise PersistenceConflict("Accepted provider identity is immutable")
+                return False
+            if (job.status not in {"submitting", "submission_unknown"} or execution["capacity_slot"] != 1
+                    or execution["claim_token"] is not None and execution["claim_token"] != binding.claim_token):
+                raise PersistenceConflict("Only the exact unresolved submission can be recovered")
+            now = max(self._now(), job.updated_at)
+            self._update_job(conn, Job.model_validate({**job.model_dump(), "status": "cancel_requested" if job.cancellation_requested_at else "running",
+                                                      "updated_at": now}))
+            conn.execute("""UPDATE product.worker_executions SET provider_job_id=%s,claim_token=NULL,
+                lease_until=NULL,next_poll_at=clock_timestamp() WHERE job_id=%s""", (receipt.provider_job_id, job.id))
+            evidence_sha256 = sha256(receipt.model_dump_json().encode()).hexdigest()
+            conn.execute("""INSERT INTO product.submission_reconciliations(job_id,provider_job_id,evidence_sha256,operator_reference)
+                VALUES(%s,%s,%s,%s)""", (job.id, receipt.provider_job_id, evidence_sha256, "durable-accepted-response-journal/v1"))
+            return True
 
     def accepted(self, claim: Claim, provider_job_id: str):
         if not isinstance(provider_job_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", provider_job_id) is None:
@@ -236,11 +367,10 @@ class WorkerRepository:
                     or raw_job.get("status") != observation.status):
                 raise PersistenceConflict("Terminal raw response does not match the accepted job")
             artifact = Artifact(id=uuid4(), sha256=sha256(raw).hexdigest(), size_bytes=len(raw), media_type="application/json")
-            self.repository.storage.put(artifact.id, raw)
+            self.repository._write_artifact(conn, row["owner_key"], job.document_id, artifact, raw)
             # Large/fsynced writes can outlive a lease. Do not publish using an
             # expired capability even when no replacement worker claimed yet.
             self._fenced(conn, claim)
-            self.repository._insert_artifact(conn, row["owner_key"], job.document_id, artifact)
             now = max(self._now(), job.updated_at)
             usage = Usage(estimated_credits=job.usage.estimated_credits, estimate_price_version=job.usage.estimate_price_version,
                           actual_credits=observation.usage.actual_credits, reconciliation=observation.usage.reconciliation)

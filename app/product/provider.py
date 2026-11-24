@@ -30,6 +30,7 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 class ProviderSubmission:
     provider_job_id: str
     status: str
+    raw: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -116,12 +117,16 @@ def _usage(job: dict[str, Any]) -> tuple[Usage, tuple[str, ...]]:
 class LlamaParseProvider:
     def __init__(self, *, key_provider: Callable[[], str] = _key,
                  transport: httpx.AsyncBaseTransport | None = None,
-                 max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES):
+                 max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+                 disable_cache: bool = False):
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("Invalid provider response limit")
+        if type(disable_cache) is not bool:
+            raise ValueError("Invalid provider cache policy")
         self._key_provider = key_provider
         self._transport = transport
         self._max_response_bytes = max_response_bytes
+        self._disable_cache = disable_cache
 
     @property
     def configured(self) -> bool:
@@ -178,18 +183,20 @@ class LlamaParseProvider:
 
     async def submit(self, data: bytes, filename: str, media_type: str,
                      settings: ParseSettings) -> ProviderSubmission:
+        configuration = {"tier": settings.mode, "version": settings.requested_version,
+                         "page_ranges": {"max_pages": settings.max_pages}}
+        if self._disable_cache:
+            configuration["disable_cache"] = True
         raw = await self._request(
             "POST", "/api/v2/parse/upload",
             files={"file": (filename, data, media_type)},
-            data={"configuration": json.dumps({"tier": settings.mode,
-                  "version": settings.requested_version,
-                  "page_ranges": {"max_pages": settings.max_pages}})},
+            data={"configuration": json.dumps(configuration)},
         )
         value = _object(raw, ambiguous=True)
         identity, status = value.get("id"), value.get("status")
         if not isinstance(identity, str) or _ID.fullmatch(identity) is None or not isinstance(status, str) or status not in STATUSES:
             raise _invalid(ambiguous=True)
-        return ProviderSubmission(identity, status)
+        return ProviderSubmission(identity, status, raw)
 
     async def poll(self, provider_job_id: str) -> ProviderObservation:
         if not isinstance(provider_job_id, str) or _ID.fullmatch(provider_job_id) is None:

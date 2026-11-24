@@ -1,5 +1,6 @@
-import { redirect } from "next/navigation";
+import { WorkspaceGate } from "../workspace-gate";
+import { ExtractionWorkspace } from "../extraction-workspace";
 
 export default function ExtractPage() {
-  redirect("/studio");
+  return <WorkspaceGate><ExtractionWorkspace /></WorkspaceGate>;
 }

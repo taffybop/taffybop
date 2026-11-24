@@ -8,6 +8,7 @@ import {
   getLlamaParseStatus, LLAMAPARSE_ACCEPT, LlamaParseApiError, pollLlamaParseJob, validateLlamaParseFile,
 } from "../lib/llamaparse-api";
 import type { LlamaParseConfig, LlamaParseJob, LlamaParseMode, LlamaParseResponse } from "../lib/llamaparse-api";
+import { MarkdownResult } from "./markdown-result";
 import "./llamaparse-workspace.css";
 
 type Phase = "idle" | "uploading" | "waiting" | "paused" | "check_error" | "complete" | "failed" | "submit_error";
@@ -250,7 +251,7 @@ export function LlamaParseWorkspace() {
             }}>{item.label}</button>)}</div><div className="lp-result-actions"><button className="lp-icon-button" aria-label={`Copy ${tab === "raw" ? "raw JSON" : formatName}`} title="Copy result" disabled={content === undefined} onClick={() => void copy()}><Copy size={16} aria-hidden="true" /></button><button className="lp-icon-button" aria-label={`Download ${tab === "raw" ? "raw JSON" : formatName}`} title="Download result" disabled={content === undefined} onClick={download}><Download size={16} aria-hidden="true" /></button></div></div>
             {phase === "complete" && format?.kind === "available" && <div className="lp-page-row"><label htmlFor="lp-result-page">Provider page</label><span className="lp-select-wrap"><select id="lp-result-page" value={Math.min(pageIndex, format.pages.length - 1)} onChange={(event) => { setPageIndex(Number(event.target.value)); setNotice(null); }}>{format.pages.map((page, index) => <option key={index} value={index}>Page {page.pageNumber}</option>)}</select><ChevronDown size={13} aria-hidden="true" /></span><span>Exact returned {formatName}</span></div>}
             <div id="lp-result-content" className="lp-result-content" role="tabpanel" aria-labelledby={`lp-tab-${tab}`} tabIndex={0}>
-              {content !== undefined ? content.length > 0 ? <pre>{content}</pre> : <div className="lp-empty"><strong>Empty {formatName} page</strong><p>The provider returned an empty string for this page.</p></div>
+              {content !== undefined ? content.length > 0 ? tab === "markdown" ? <MarkdownResult key={`${job?.job_id}:${pageIndex}`} content={content} /> : <pre>{content}</pre> : <div className="lp-empty"><strong>Empty {formatName} page</strong><p>The provider returned an empty string for this page.</p></div>
                 : phase === "complete" ? <div className="lp-empty"><FileText size={28} strokeWidth={1.4} aria-hidden="true" /><strong>{format?.kind === "unsupported" ? "Unrecognized format" : `${tab === "raw" ? "JSON" : formatName === "text" ? "Text" : "Markdown"} not returned`}</strong><p>{format?.kind === "unsupported" ? "This output cannot be displayed as pages. The original response is available in Raw JSON." : "LlamaParse did not return pages in this format. Check the other tabs or the raw response."}</p></div>
                   : <div className="lp-empty"><div className="lp-result-symbol" aria-hidden="true">{tab === "raw" ? "{ }" : tab === "markdown" ? "M↓" : "Aa"}</div><strong>{busy ? "Your result is on its way" : "The result will appear here"}</strong><p>{busy ? "We’re checking the provider’s job status. You can stop waiting without cancelling the job." : "Parse a document to see the output returned by LlamaParse."}</p></div>}
             </div>
