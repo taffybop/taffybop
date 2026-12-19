@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f8f4">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>TaffyBop — Documents, made useful.</title>
+  <meta name="description" content="Extract structured fields and repeating rows from documents, review values alongside the source, and download JSON or CSV.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="TaffyBop — Documents, made useful.">
+  <meta property="og:description" content="Turn documents into structured data and review each field beside its source.">
+  <meta property="og:url" content="https://taffybop.io/">
+  <link rel="canonical" href="https://taffybop.io/">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body class="tbp-public">
+  <a href="#main-content" class="tbp-skip">Skip to content</a>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" class="tbp-symbols">
+    <defs>
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-7-7 7 7 7-7"/></symbol>
+      <symbol id="file" viewBox="0 0 24 24"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 4h4"/></symbol>
+      <symbol id="list" viewBox="0 0 24 24"><path d="m2 6 2 2 3-4m-5 13 2 2 3-4m4-9h10M11 17h10"/></symbol>
+      <symbol id="code" viewBox="0 0 24 24"><path d="M9 2H7Q5 2 5 5v4q0 3-3 3 3 0 3 3v4q0 3 2 3h2m6-20h2q2 0 2 3v4q0 3 3 3-3 0-3 3v4q0 3-2 3h-2"/></symbol>
+      <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+      <symbol id="panel" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M9 4v16"/></symbol>
+      <symbol id="table" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="2"/><path d="M2 9h20M2 15h20M12 9v12"/></symbol>
+      <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    </defs>
+  </svg>
+  <header class="tbp-site-header">
+    <div class="tbp-header-inner">
+      <a href="/" class="tbp-brand" aria-label="TaffyBop home"><img src="/icon.svg" alt="" width="27" height="27">taffybop</a>
+      <nav aria-label="Main navigation">
+        <a class="tbp-nav-guide" href="#workflow">How it works</a>
+        <a class="tbp-sign-in-link" href="https://app.taffybop.io/sign-in">Sign in</a>
+        <a class="tbp-button tbp-button-small" href="https://app.taffybop.io/sign-up">Create account<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+      </nav>
+    </div>
+  </header>
+  <main id="main-content">
+    <section class="tbp-hero">
+      <div class="tbp-hero-copy">
+        <span class="tbp-eyebrow"><span aria-hidden="true"></span>A clearer way to work with documents</span>
+        <h1>Less searching.<br><span>More understanding.</span></h1>
+        <p>Turn the information in your documents into structured data. Choose your fields, review them beside the source, and export the results.</p>
+        <div class="tbp-hero-actions">
+          <a class="tbp-button" href="https://app.taffybop.io/sign-up">Get started<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a class="tbp-text-link" href="#workflow">See how it works<svg aria-hidden="true"><use href="#down"/></svg></a>
+        </div>
+        <div class="tbp-hero-notes">
+          <span><svg aria-hidden="true"><use href="#file"/></svg>Keep the original</span>
+          <span><svg aria-hidden="true"><use href="#list"/></svg>Review the details</span>
+          <span><svg aria-hidden="true"><use href="#code"/></svg>Export your data</span>
+        </div>
+      </div>
+      <div class="tbp-hero-visual">
+        <div class="tbp-visual-backdrop" aria-hidden="true"></div>
+        <figure class="tbp-product-preview" aria-labelledby="tbp-preview-caption">
+          <div class="tbp-preview-top">
+            <div class="tbp-window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <span>Document workspace</span><svg aria-hidden="true"><use href="#panel"/></svg>
+          </div>
+          <div class="tbp-preview-body">
+            <div class="tbp-preview-file">
+              <span class="tbp-file-icon"><svg aria-hidden="true"><use href="#file"/></svg></span>
+              <div><strong>sample-invoice.pdf</strong><span>Example document · 1 page</span></div>
+              <span class="tbp-mini-tag">PDF</span>
+            </div>
+            <div class="tbp-preview-columns">
+              <div class="tbp-paper">
+                <div class="tbp-paper-brand"><span aria-hidden="true">N</span>NORTHLINE STUDIO</div>
+                <h2>Invoice</h2>
+                <div class="tbp-paper-meta"><span>INVOICE NO.</span><strong>INV–014</strong></div>
+                <div class="tbp-paper-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="tbp-paper-row"><span>Description</span><span>Amount</span></div>
+                <div class="tbp-paper-row"><span>Design services</span><span>208.00</span></div>
+                <div class="tbp-paper-highlight"><span>Total</span><strong>208.00</strong></div>
+                <div class="tbp-paper-foot" aria-hidden="true"><i></i><i></i></div>
+                <span class="tbp-paper-page">1 / 1</span>
+              </div>
+              <div class="tbp-preview-fields">
+                <div class="tbp-preview-tabs"><strong>Fields</strong><span>JSON</span></div>
+                <div class="tbp-example-field"><span class="tbp-example-field-label">invoice_number <span>Text</span></span><div>INV–014</div></div>
+                <div class="tbp-example-field"><span class="tbp-example-field-label">vendor_name <span>Text</span></span><div>Northline Studio</div></div>
+                <div class="tbp-example-field tbp-example-field-active">
+                  <span class="tbp-example-field-label">total_amount <span>Number</span></span><div>208.00</div>
+                  <span class="tbp-source-link"><svg aria-hidden="true"><use href="#file"/></svg> Source · page 1</span>
+                </div>
+                <div class="tbp-preview-export"><svg aria-hidden="true"><use href="#table"/></svg>JSON &amp; CSV exports<svg aria-hidden="true"><use href="#arrow"/></svg></div>
+              </div>
+            </div>
+          </div>
+          <figcaption id="tbp-preview-caption">Example invoice and extracted fields</figcaption>
+        </figure>
+        <div class="tbp-visual-note"><span><svg aria-hidden="true"><use href="#check"/></svg></span>Your source stays in view.</div>
+      </div>
+    </section>
+    <section class="tbp-workflow" id="workflow" aria-labelledby="tbp-workflow-title">
+      <div class="tbp-section-heading">
+        <span class="tbp-eyebrow">From file to useful information</span>
+        <h2 id="tbp-workflow-title">A simple flow. Room for the details.</h2>
+        <p>Keep your documents, extraction templates, and reviewed results together.</p>
+      </div>
+      <div class="tbp-workflow-grid">
+        <article>
+          <div class="tbp-step-heading"><span class="tbp-step-icon"><svg aria-hidden="true"><use href="#file"/></svg></span><span class="tbp-step-number">01</span></div>
+          <h3>Bring your document</h3>
+          <p>Upload a file and inspect its saved pages. Keep the original close as you work.</p>
+        </article>
+        <article>
+          <div class="tbp-step-heading"><span class="tbp-step-icon"><svg aria-hidden="true"><use href="#layers"/></svg></span><span class="tbp-step-number">02</span></div>
+          <h3>Choose what matters</h3>
+          <p>Let TaffyBop suggest fields and repeating rows, or use a template you’ve already saved.</p>
+        </article>
+        <article>
+          <div class="tbp-step-heading"><span class="tbp-step-icon"><svg aria-hidden="true"><use href="#list"/></svg></span><span class="tbp-step-number">03</span></div>
+          <h3>Review and export</h3>
+          <p>Compare values with the source, save corrections, and download the results as JSON or CSV.</p>
+        </article>
+      </div>
+    </section>
+    <section class="tbp-bottom-cta">
+      <div><span class="tbp-eyebrow">Your next document starts here</span><h2>Make the important details easier to find.</h2></div>
+      <a class="tbp-button" href="https://app.taffybop.io/sign-up">Create your account<svg aria-hidden="true"><use href="#arrow"/></svg></a>
+    </section>
+  </main>
+  <footer class="tbp-site-footer">
+    <a href="/" class="tbp-brand" aria-label="TaffyBop home"><img src="/icon.svg" alt="" width="27" height="27">taffybop</a>
+    <p>Documents, made useful.</p>
+    <div><a href="/privacy">Privacy</a><a href="https://app.taffybop.io/sign-in">Sign in</a></div>
+  </footer>
+</body>
+</html>

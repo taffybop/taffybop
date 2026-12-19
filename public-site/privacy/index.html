@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f8f4">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Privacy and document processing — TaffyBop</title>
+  <meta name="description" content="Find out how the TaffyBop website and signed-in workspace handle your account, documents and results.">
+  <link rel="canonical" href="https://taffybop.io/privacy">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/site.css">
+</head>
+<body class="tbp-public">
+  <a href="#main-content" class="tbp-skip">Skip to content</a>
+  <header class="tbp-site-header">
+    <div class="tbp-header-inner">
+      <a href="/" class="tbp-brand" aria-label="TaffyBop home"><img src="/icon.svg" alt="" width="27" height="27">taffybop</a>
+      <a class="tbp-sign-in-link" href="/">Back to home</a>
+    </div>
+  </header>
+  <main id="main-content" class="tbp-article">
+    <h1>Privacy and document processing</h1>
+    <p>This public site at taffybop.io displays an example invoice. It does not accept uploads or check whether you’re signed in. Sign in and Create account take you to the separate workspace at app.taffybop.io.</p>
+    <h2>Signing in</h2>
+    <p>Auth0 handles sign-in by email or through Google. The workspace uses your account identifier and verified email to identify you and uses cookies to keep you signed in. You can sign out from your account.</p>
+    <h2>Uploading and saving</h2>
+    <p>Cloudflare forwards requests to the workspace on Google Cloud Run, including uploads and downloads. TaffyBop uses private Cloudflare R2 storage and a Neon database to store files, account details, templates, saved results and usage records. Signing out or closing a tab leaves saved documents and results in your workspace.</p>
+    <h2>Processing a document</h2>
+    <p>When you request a new parse, TaffyBop sends your file to LlamaParse. For extraction, TaffyBop sends parsed content and extraction instructions to the selected model through Sarvam. A saved parse can be reused. These services may retain data under their own policies.</p>
+    <h2>Before you upload</h2>
+    <p>Use documents you have permission to share with these services. Avoid sensitive or confidential information during testing. Check extracted values against the original before using or sharing them.</p>
+    <h2>Website traffic</h2>
+    <p>Hosting and network providers can receive connection details such as your IP address, browser type and the requested path. The public homepage and this page load no advertising or analytics scripts.</p>
+  </main>
+</body>
+</html>
