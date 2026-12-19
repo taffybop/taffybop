@@ -22,11 +22,11 @@
   </header>
   <main id="main-content" class="tbp-article">
     <h1>Privacy and document processing</h1>
-    <p>This public site at taffybop.io displays an example invoice. It does not accept uploads or check whether you’re signed in. Sign in and Create account take you to the separate workspace at app.taffybop.io.</p>
+    <p>This public site at taffybop.io displays an example invoice. It does not accept uploads or check whether you’re signed in. Sign in and Create account open TaffyBop’s separate workspace on Google Cloud Run. During setup, its web address ends in asia-south1.run.app.</p>
     <h2>Signing in</h2>
     <p>Auth0 handles sign-in by email or through Google. The workspace uses your account identifier and verified email to identify you and uses cookies to keep you signed in. You can sign out from your account.</p>
     <h2>Uploading and saving</h2>
-    <p>Cloudflare forwards requests to the workspace on Google Cloud Run, including uploads and downloads. TaffyBop uses private Cloudflare R2 storage and a Neon database to store files, account details, templates, saved results and usage records. Signing out or closing a tab leaves saved documents and results in your workspace.</p>
+    <p>The workspace receives your uploads and handles downloads on Google Cloud Run. TaffyBop uses private Cloudflare R2 storage and a Neon database to store files, account details, templates, saved results and usage records. Signing out or closing a tab leaves saved documents and results in your workspace.</p>
     <h2>Processing a document</h2>
     <p>When you request a new parse, TaffyBop sends your file to LlamaParse. For extraction, TaffyBop sends parsed content and extraction instructions to the selected model through Sarvam. A saved parse can be reused. These services may retain data under their own policies.</p>
     <h2>Before you upload</h2>
