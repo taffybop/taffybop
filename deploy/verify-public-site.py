@@ -7,7 +7,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 SITE = Path(__file__).resolve().parents[1] / "public-site"
-APP = "https://app.taffybop.io"
+APP = "https://taffybop-api-1061605672294.asia-south1.run.app"
 ROUTES = {
     "documents": "documents", "studio": "documents", "parse": "documents",
     "extract": "extract", "knowledge": "knowledge", "legacy": "legacy",
