@@ -6,6 +6,7 @@ are different units: the latter do not establish prepaid balance or an invoice
 ceiling. No registration or reservation performs provider I/O.
 """
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
@@ -32,7 +33,7 @@ HALTING_REASONS = frozenset({
 })
 MESSAGES = {
     "operational_policy_missing": "Processing is not configured for this provider account.",
-    "operational_policy_expired": "The approved local provider configuration has expired.",
+    "operational_policy_expired": "The approved processing window has expired.",
     "operational_policy_halted": "Processing is paused after a provider or usage problem. Saved results remain available.",
     "operational_credits_exhausted": "The recorded free provider credits cannot cover this document.",
     "operational_dispatch_consumed": "This operation already has a provider reservation; it will not be submitted again.",
@@ -135,8 +136,56 @@ def register_operational_policy(database, policy, *, authorization_evidence: byt
                 policy.credential_sha256, fingerprint, Jsonb(payload)))
 
 
+@dataclass(frozen=True)
+class WindowedPolicy:
+    """A separate hosted approval. Never mutate or re-register the original policy."""
+
+    original: OperationalProviderPolicy
+    window_id: UUID
+    approval_sha256: str
+    observation_sha256: str
+    approved_at: datetime
+    valid_until: datetime
+    committed_at_start: Decimal
+    additional_limit: Decimal
+
+    def __getattr__(self, name):
+        return getattr(self.original, name)
+
+    def model_dump(self, *, mode):
+        # Include both authorities in the deterministic per-job binding.
+        return {"original": self.original.model_dump(mode=mode), "window_id": str(self.window_id),
+                "approval_sha256": self.approval_sha256, "observation_sha256": self.observation_sha256,
+                "starts_at": self.approved_at.isoformat(), "valid_until": self.valid_until.isoformat(),
+                "committed_at_start": str(self.committed_at_start), "additional_limit": str(self.additional_limit)}
+
+
+def _hosted_window(conn, original, fingerprint, *, historical_at=None):
+    # Local databases stop at 027. Only 030 provides this append-only extension.
+    if not conn.execute("SELECT to_regclass('product.cloud_provider_windows') IS NOT NULL AS present").fetchone()["present"]:
+        return original
+    row = conn.execute("""SELECT w.*, d.active AND d.config_sha256=w.config_sha256 AS bound
+        FROM product.cloud_provider_windows w LEFT JOIN product.cloud_run_deployment d ON d.singleton
+        WHERE w.policy_id=%s AND (%s::timestamptz IS NULL
+            OR (w.starts_at<=%s::timestamptz AND w.valid_until>%s::timestamptz))
+        ORDER BY w.starts_at DESC LIMIT 1""", (original.id, historical_at, historical_at, historical_at)).fetchone()
+    if row is None:
+        if historical_at is not None and not original.approved_at <= historical_at < original.valid_until:
+            raise OperationalPolicyError()
+        return original if historical_at is not None or original.evidence_kind == "synthetic_mock" else None
+    if ((historical_at is None and not row["bound"]) or row["policy_sha256"] != fingerprint
+            or row["unit"] != ("llama_credits" if original.provider == "llamaparse" else "inr_estimate")
+            or not original.valid_until <= row["starts_at"] < row["valid_until"]
+            or row["approved_at"] > row["starts_at"]):
+        raise OperationalPolicyError()
+    return WindowedPolicy(original, row["id"], row["approval_sha256"], row["observation_sha256"],
+                          row["starts_at"], row["valid_until"], row["committed_at_start"], row["additional_limit"])
+
+
 def get_operational_policy(conn, policy_id, *, provider=None, credential_sha256=None,
-                           synthetic_for_mock=False, require_active=True):
+                           synthetic_for_mock=False, require_active=True, historical_at=None):
+    if historical_at is not None and require_active:
+        raise OperationalPolicyError()
     row = conn.execute("SELECT * FROM product.operational_provider_policies WHERE id=%s", (policy_id,)).fetchone()
     if row is None:
         raise OperationalPolicyError("operational_policy_missing")
@@ -149,6 +198,10 @@ def get_operational_policy(conn, policy_id, *, provider=None, credential_sha256=
         raise OperationalPolicyError()
     if policy.evidence_kind == "synthetic_mock" and not synthetic_for_mock:
         raise OperationalPolicyError("operational_policy_synthetic")
+    effective = _hosted_window(conn, policy, row["manifest_sha256"], historical_at=historical_at)
+    if effective is None and require_active:
+        raise OperationalPolicyError("operational_policy_missing")
+    policy = effective or policy
     if require_active:
         current = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
         if not policy.approved_at <= current < policy.valid_until:
@@ -203,6 +256,9 @@ def reserve_operational_dispatch(conn, policy_id, operation_id, *, owner_key, re
         raise OperationalPolicyError("operational_dispatch_consumed")
     totals = _totals(conn, policy.id)
     if policy.provider == "llamaparse" and totals["committed"] + amount > policy.initial_credit_balance:
+        raise OperationalPolicyError("operational_credits_exhausted")
+    if isinstance(policy, WindowedPolicy) and not (
+            0 <= totals["committed"] - policy.committed_at_start <= policy.additional_limit - amount):
         raise OperationalPolicyError("operational_credits_exhausted")
     conn.execute("""INSERT INTO product.operational_provider_reservations
         (operation_id,policy_id,owner_key,request_sha256,source_sha256,settings_sha256,reserved_amount,unit)
@@ -259,13 +315,23 @@ def operational_policy_status(database, policy_id, *, synthetic_for_mock=False):
     with database.connect() as conn:
         conn.execute("SET TRANSACTION READ ONLY")
         policy = get_operational_policy(conn, policy_id, synthetic_for_mock=True, require_active=False)
+        awaiting_approval = (not isinstance(policy, WindowedPolicy) and policy.evidence_kind != "synthetic_mock"
+            and conn.execute("SELECT to_regclass('product.cloud_provider_windows') IS NOT NULL AS present").fetchone()["present"])
         totals = _totals(conn, policy.id)
         halted_reason = conn.execute("SELECT product.operational_effective_halt(%s) AS reason", (policy.id,)).fetchone()["reason"]
         reconciled = conn.execute("SELECT count(*) AS n FROM product.operational_usage_reconciliations WHERE policy_id=%s", (policy.id,)).fetchone()["n"]
         disconnects = conn.execute("SELECT count(*) AS n FROM product.operational_disconnect_reconciliations WHERE policy_id=%s", (policy.id,)).fetchone()["n"]
         current = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
     remaining = max(Decimal(0), policy.initial_credit_balance - totals["committed"]) if policy.initial_credit_balance is not None else None
-    enabled = bool(policy.approved_at <= current < policy.valid_until and not halted_reason and (remaining is None or remaining > 0)
+    window_remaining = None
+    if isinstance(policy, WindowedPolicy):
+        used = totals["committed"] - policy.committed_at_start
+        window_remaining = max(Decimal(0), policy.additional_limit - used) if used >= 0 else Decimal(0)
+        if remaining is not None:
+            remaining = min(remaining, window_remaining)
+    enabled = bool(not awaiting_approval and policy.approved_at <= current < policy.valid_until
+                   and not halted_reason and (remaining is None or remaining > 0)
+                   and (window_remaining is None or window_remaining > 0)
                    and (policy.evidence_kind != "synthetic_mock" or synthetic_for_mock))
     remaining_text = str(remaining) if remaining is not None else None
     return {"policy_id": str(policy.id), "provider": policy.provider, "evidence_kind": policy.evidence_kind,

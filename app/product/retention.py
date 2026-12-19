@@ -291,9 +291,12 @@ class LocalDeletionLedger:
 def bind_deletion_ledger(database,ledger):
     ledger.require_ready()
     with database.connect() as conn:
-        conn.execute("INSERT INTO product.deletion_ledger_binding(singleton,ledger_id) VALUES(true,%s) ON CONFLICT DO NOTHING",(ledger.identity,))
-        value=conn.execute("SELECT ledger_id FROM product.deletion_ledger_binding WHERE singleton").fetchone()["ledger_id"]
-        if value!=ledger.identity:
+        if isinstance(ledger, LocalDeletionLedger):
+            conn.execute("INSERT INTO product.deletion_ledger_binding(singleton,ledger_id) VALUES(true,%s) ON CONFLICT DO NOTHING",(ledger.identity,))
+        else:
+            conn.execute("SET TRANSACTION READ ONLY")
+        row=conn.execute("SELECT ledger_id FROM product.deletion_ledger_binding WHERE singleton").fetchone()
+        if not row or row["ledger_id"]!=ledger.identity:
             raise ArtifactStorageError("database requires its original independently restored deletion ledger")
 
 
@@ -379,9 +382,13 @@ class RetentionManager:
                 result["purged_documents"] += 1
         return result
 
-    def collect_orphans(self, *, min_age_seconds=3600, limit=100):
+    @staticmethod
+    def _validate_orphan_bounds(min_age_seconds, limit):
         if type(min_age_seconds) is not int or not 60 <= min_age_seconds <= 365*86400 or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Explicit bounded orphan collection requires an age of at least 60 seconds")
+
+    def collect_orphans(self, *, min_age_seconds=3600, limit=100):
+        self._validate_orphan_bounds(min_age_seconds, limit)
         if self.storage.local_root is None:
             return self._collect_remote_orphans(min_age_seconds=min_age_seconds, limit=limit)
         removed = scanned = 0
@@ -425,19 +432,42 @@ class RetentionManager:
                     removed += int(self.storage.delete(identity))
         return {"scanned": min(scanned,limit*10), "removed": removed}
 
-    def _collect_remote_orphans(self, *, min_age_seconds, limit):
+    def collect_remote_orphans_page(self, *, cursor=None, min_age_seconds=3600, limit=100):
+        """Explicit operator maintenance only. No automatic loop or scheduled deletion.
+
+        Continue using next_cursor even on a page with no eligible UUIDs. R2
+        listings can change between calls; only a returned cursor of None ends
+        this pass. Recheck the ledger, grace period and database on every page.
+        """
+        self._validate_orphan_bounds(min_age_seconds, limit)
+        if self.storage.local_root is not None:
+            raise ValueError("Paged orphan collection requires remote storage")
+        return self._collect_remote_orphans(min_age_seconds=min_age_seconds, limit=limit,
+                                            paged=True, cursor=cursor)
+
+    def _collect_remote_orphans(self, *, min_age_seconds, limit, paged=False, cursor=None):
         """One bounded listing of the configured private UUID namespace.
 
         No object outside this namespace is considered, and the same database
         publication lock protects local and remote garbage collection. A live
         or uncertain database reference always wins over an object's age.
         """
-        from datetime import timedelta
         removed = scanned = 0
         with self.database.connect() as conn:
             conn.execute("SELECT pg_advisory_xact_lock(729041, 110)")
             cutoff = datetime.now(timezone.utc) - timedelta(seconds=min_age_seconds)
-            for item in self.storage.list_artifacts(limit=min(limit * 10, 1000)):
+            if paged:
+                self.ledger.require_ready()
+                binding = conn.execute("SELECT ledger_id FROM product.deletion_ledger_binding WHERE singleton FOR SHARE").fetchone()
+                if not binding or binding["ledger_id"] != self.ledger.identity:
+                    raise ArtifactStorageError("Orphan collection requires the original deletion ledger")
+                # Cap the *listing* at the delete limit so advancing a cursor
+                # can never skip the tail of a partly processed service page.
+                page = self.storage.list_artifacts_page(limit=limit, cursor=cursor)
+                artifacts = page.artifacts
+            else:
+                artifacts = self.storage.list_artifacts(limit=min(limit * 10, 1000))
+            for item in artifacts:
                 scanned += 1
                 if item.modified_at > cutoff:
                     continue
@@ -450,4 +480,6 @@ class RetentionManager:
                 removed += int(self.storage.delete(item.artifact_id))
                 if removed >= limit:
                     break
+        if paged:
+            return {"scanned": scanned, "removed": removed, "next_cursor": page.next_cursor}
         return {"scanned": scanned, "removed": removed}

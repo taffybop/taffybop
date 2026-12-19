@@ -24,6 +24,7 @@ from pydantic import Field, model_validator
 from psycopg.types.json import Jsonb
 
 from app.product.contracts import Contract, Job, ParseResult
+from app.product.database import MigrationError
 from app.product.extraction_models import ExtractionRun
 from app.product.operational_policy import get_operational_policy, OperationalPolicyError, settle_operational_dispatch
 
@@ -71,21 +72,11 @@ class OperationalWorkerConfig(Contract):
         return self
 
 
-class OperationalWorker:
-    def __init__(self, database, storage_root, ledger_root, config, *, environ=None,
-                 parse_transport=None, extraction_transport=None):
-        self.database = database
-        self.storage_root, self.ledger_root = Path(storage_root), Path(ledger_root)
-        if (not self.storage_root.is_absolute() or not self.ledger_root.is_absolute()
-                or self.storage_root == self.ledger_root or ".." in self.storage_root.parts or ".." in self.ledger_root.parts
-                or self.storage_root.is_relative_to(self.ledger_root) or self.ledger_root.is_relative_to(self.storage_root)):
-            raise ValueError("Separate private artifact and deletion roots are required")
-        self.config = OperationalWorkerConfig.model_validate(config.model_dump(mode="json"))
-        self.environ = dict(os.environ if environ is None else environ)
-        for transport in (parse_transport, extraction_transport):
-            if transport is not None and not isinstance(transport, httpx.MockTransport):
-                raise ValueError("Injected operational transport must be an in-memory test mock")
-        self.parse_transport, self.extraction_transport = parse_transport, extraction_transport
+class _StandingOperations:
+    """Shared policy checks and exact one-use authorities for both coordinators."""
+
+    def _account_evidence(self, provider):
+        raise NotImplementedError
 
     def _policy(self, conn, provider, *, active=True):
         key_name = "LLAMA_CLOUD_API_KEY" if provider == "llamaparse" else "TAFFYBOP_SARVAM_API_KEY"
@@ -97,26 +88,24 @@ class OperationalWorker:
         return get_operational_policy(conn, policy_id, provider=provider, credential_sha256=sha256(key.encode()).hexdigest(),
             synthetic_for_mock=isinstance(transport, httpx.MockTransport), require_active=active)
 
-    def check(self):
-        """Read-only configuration validation; no registration, claim or provider I/O."""
-        from app.product.runtime_profile import RuntimeProfile, RuntimeProfileError
-        if RuntimeProfile.from_env() is not RuntimeProfile.PRODUCT_WORKER_LOCAL:
-            raise RuntimeProfileError()
+    def _check_policies(self):
         with self.database.connect() as conn:
             conn.execute("SET TRANSACTION READ ONLY")
             for provider in ("llamaparse", "sarvam"):
                 policy = self._policy(conn, provider, active=False)
-                if sha256(private_bytes(self.config.account_evidence_paths[provider])).hexdigest() != policy.account_evidence_sha256:
+                if sha256(self._account_evidence(provider)).hexdigest() != policy.account_evidence_sha256:
                     raise OperationalPolicyError()
         return {"configured": True, "provider_calls": 0}
 
-    def _parse_candidate(self):
+    def _parse_candidate(self, target_id: UUID | None = None):
         with self.database.connect() as conn:
             # Existing capacity must be reconciled using its own immutable authority.
             active = conn.execute("""SELECT j.*,q.payload AS authority FROM product.worker_executions e
                 JOIN product.jobs j ON j.id=e.job_id LEFT JOIN product.parse_qualification_reservations r ON r.job_id=j.id
                 LEFT JOIN product.parse_qualifications q ON q.id=r.qualification_id WHERE e.capacity_slot=1""").fetchone()
             if active:
+                if target_id is not None and active["id"] != target_id:
+                    return None
                 authority = active["authority"] or {}
                 if authority.get("operational_policy_id") != str(self.config.llama_policy_id):
                     return None
@@ -132,10 +121,11 @@ class OperationalWorker:
                 AND (q.id IS NULL OR q.payload->>'operational_policy_id'=%s)
                 AND (j.payload->>'created_at')::timestamptz >= (SELECT (payload->>'approved_at')::timestamptz
                     FROM product.operational_provider_policies WHERE id=%s)
+                AND (%s::uuid IS NULL OR j.id=%s)
                 AND EXISTS(SELECT 1 FROM product.quota_reservations c WHERE c.job_id=j.id)
                 ORDER BY coalesce((SELECT max(e.admitted_at) FROM product.worker_executions e JOIN product.jobs old
                   ON old.id=e.job_id WHERE old.owner_key=j.owner_key),'-infinity'::timestamptz),
-                  j.payload->>'created_at',j.id LIMIT 1""", (str(self.config.llama_policy_id), self.config.llama_policy_id)).fetchone()
+                  j.payload->>'created_at',j.id LIMIT 1""", (str(self.config.llama_policy_id), self.config.llama_policy_id, target_id, target_id)).fetchone()
 
     def _register_parse(self, row):
         from app.product.parse_qualification import (qualification_from_json, StandingFreeCreditParseAuthorization,
@@ -146,7 +136,7 @@ class OperationalWorker:
         job = Job.model_validate(row["payload"])
         with self.database.connect() as conn:
             policy = self._policy(conn, "llamaparse")
-        observed = private_bytes(self.config.account_evidence_paths["llamaparse"])
+        observed = self._account_evidence("llamaparse")
         if job.created_at < policy.approved_at:
             raise OperationalPolicyError("operational_legacy_queue")
         approved = job.created_at
@@ -171,26 +161,14 @@ class OperationalWorker:
         register_parse_qualification(self.database, value, authorization_evidence=evidence, account_evidence=observed)
         return value
 
-    def _recover_parse_receipts(self):
-        from app.product.parse_qualification import qualification_from_json
-        from app.product.worker import recover_qualified_submissions
-        with self.database.connect() as conn:
-            rows = conn.execute("""SELECT q.payload FROM product.worker_executions e
-                JOIN product.parse_qualification_reservations r ON r.job_id=e.job_id
-                JOIN product.parse_qualifications q ON q.id=r.qualification_id
-                WHERE e.capacity_slot=1 AND e.provider_job_id IS NULL
-                  AND q.payload->>'operational_policy_id'=%s""", (str(self.config.llama_policy_id),)).fetchall()
-        for row in rows:
-            recover_qualified_submissions(self.database, self.storage_root, self.ledger_root,
-                                           qualification_from_json(json.dumps(row["payload"])))
-
-    def _settle_parses(self):
+    def _settle_parses(self, target_id: UUID | None = None):
         with self.database.connect() as conn:
             rows = conn.execute("""SELECT j.id,j.payload FROM product.operational_provider_reservations r
                 JOIN product.jobs j ON j.id=r.operation_id LEFT JOIN product.operational_provider_outcomes o ON o.operation_id=j.id
                 WHERE r.policy_id=%s AND o.operation_id IS NULL
+                AND (%s::uuid IS NULL OR j.id=%s)
                 AND j.payload->>'status' IN ('succeeded','failed','cancelled','submission_unknown')""",
-                (self.config.llama_policy_id,)).fetchall()
+                (self.config.llama_policy_id, target_id, target_id)).fetchall()
             for row in rows:
                 job = row["payload"]
                 actual = (job.get("usage") or {}).get("actual_credits")
@@ -203,7 +181,7 @@ class OperationalWorker:
                 settle_operational_dispatch(conn, self.config.llama_policy_id, row["id"], status=state,
                     actual_amount=actual, reason=reason)
 
-    def _settle_extractions(self):
+    def _settle_extractions(self, target_id: UUID | None = None):
         """Recover persisted terminal usage and expired claims without another POST."""
         from app.product.extraction_qualification import ExtractionTransportAuthorization
         from app.product.extraction_provider_budget import settle_provider_budget
@@ -218,7 +196,8 @@ class OperationalWorker:
                 JOIN product.extractions e ON a.payload->'run_ids' @> jsonb_build_array(e.id::text)
                 LEFT JOIN product.operational_provider_outcomes o ON o.operation_id=e.id
                 WHERE b.account_evidence->>'operational_policy_id'=%s AND o.operation_id IS NULL
-                  AND e.payload->>'status'<>'queued' FOR UPDATE OF e""", (str(self.config.sarvam_policy_id),)).fetchall()
+                  AND (%s::uuid IS NULL OR e.id=%s)
+                  AND e.payload->>'status'<>'queued' FOR UPDATE OF e""", (str(self.config.sarvam_policy_id), target_id, target_id)).fetchall()
             for row in rows:
                 if (row["payload"]["status"] == "extracting" and row["lease_until"] is not None
                         and row["lease_until"] <= row["current_time"]):
@@ -228,7 +207,7 @@ class OperationalWorker:
                     halt_operational_policy(conn, self.config.sarvam_policy_id, "provider_dispatch_unknown")
                 settle_provider_budget(conn, ExtractionTransportAuthorization.model_validate(row["authority"]))
 
-    def _extraction_candidate(self):
+    def _extraction_candidate(self, target_id: UUID | None = None):
         with self.database.connect() as conn:
             return conn.execute("""SELECT e.*,t.payload AS authority FROM product.extractions e
                 JOIN product.documents d ON (d.owner_key,d.id)=(e.owner_key,e.document_id)
@@ -243,9 +222,10 @@ class OperationalWorker:
                 AND (t.id IS NULL OR t.authorization_reference='operational-extraction-'||e.id::text)
                 AND (e.payload->>'created_at')::timestamptz >= (SELECT (payload->>'approved_at')::timestamptz
                     FROM product.operational_provider_policies WHERE id=%s)
+                AND (%s::uuid IS NULL OR e.id=%s)
                 AND EXISTS(SELECT 1 FROM product.extraction_credit_reservations c WHERE c.run_id=e.id)
                 ORDER BY CASE WHEN e.payload->>'status'='queued' THEN 1 ELSE 0 END,
-                    e.payload->>'created_at',e.id LIMIT 1""", (str(self.config.sarvam_policy_id), self.config.sarvam_policy_id)).fetchone()
+                    e.payload->>'created_at',e.id LIMIT 1""", (str(self.config.sarvam_policy_id), self.config.sarvam_policy_id, target_id, target_id)).fetchone()
 
     def _register_extraction(self, row):
         from app.product.extraction_allowance import ExtractionAllowance, register_extraction_allowance
@@ -294,7 +274,7 @@ class OperationalWorker:
             authorization_reference="operational-extraction-"+str(run.id), authorization_evidence_sha256=sha256(evidence).hexdigest())
         if row.get("authority") and row["authority"] != authority.model_dump(mode="json"):
             raise OperationalPolicyError("operational_policy_invalid")
-        observation = private_bytes(self.config.account_evidence_paths["sarvam"])
+        observation = self._account_evidence("sarvam")
         account = StandingExtractionProviderAccountEvidence(evidence_kind="standing_account_policy", operational_policy_id=policy.id,
             account_reference=policy.account_reference, credential_sha256=policy.credential_sha256,
             observed_at=policy.observed_at, valid_until=policy.valid_until, source_reference=policy.authorization_reference,
@@ -346,8 +326,66 @@ class OperationalWorker:
                 "updated_at": datetime.now(timezone.utc)})
             conn.execute("UPDATE product.extractions SET payload=%s WHERE id=%s", (Jsonb(updated.model_dump(mode="json")), row["id"]))
 
+
+class OperationalWorker(_StandingOperations):
+    def __init__(self, database, storage_root, ledger_root, config, *, environ=None,
+                 parse_transport=None, extraction_transport=None):
+        self.database = database
+        self.storage_root, self.ledger_root = Path(storage_root), Path(ledger_root)
+        if (not self.storage_root.is_absolute() or not self.ledger_root.is_absolute()
+                or self.storage_root == self.ledger_root or ".." in self.storage_root.parts or ".." in self.ledger_root.parts
+                or self.storage_root.is_relative_to(self.ledger_root) or self.ledger_root.is_relative_to(self.storage_root)):
+            raise ValueError("Separate private artifact and deletion roots are required")
+        self.config = OperationalWorkerConfig.model_validate(config.model_dump(mode="json"))
+        self.environ = dict(os.environ if environ is None else environ)
+        for transport in (parse_transport, extraction_transport):
+            if transport is not None and not isinstance(transport, httpx.MockTransport):
+                raise ValueError("Injected operational transport must be an in-memory test mock")
+        self.parse_transport, self.extraction_transport = parse_transport, extraction_transport
+
+    def _account_evidence(self, provider):
+        return private_bytes(self.config.account_evidence_paths[provider])
+
+    def check(self):
+        """Read-only configuration validation; no registration, claim or provider I/O."""
+        from app.product.runtime_profile import RuntimeProfile, RuntimeProfileError
+        if RuntimeProfile.from_env() is not RuntimeProfile.PRODUCT_WORKER_LOCAL:
+            raise RuntimeProfileError()
+        return self._check_policies()
+
+    def _recover_parse_receipts(self):
+        from app.product.parse_qualification import qualification_from_json
+        from app.product.worker import recover_qualified_submissions
+        with self.database.connect() as conn:
+            rows = conn.execute("""SELECT q.payload FROM product.worker_executions e
+                JOIN product.parse_qualification_reservations r ON r.job_id=e.job_id
+                JOIN product.parse_qualifications q ON q.id=r.qualification_id
+                WHERE e.capacity_slot=1 AND e.provider_job_id IS NULL
+                  AND q.payload->>'operational_policy_id'=%s""", (str(self.config.llama_policy_id),)).fetchall()
+        for row in rows:
+            recover_qualified_submissions(self.database, self.storage_root, self.ledger_root,
+                                           qualification_from_json(json.dumps(row["payload"])))
+
     async def tick(self):
         """One pass; known provider IDs may poll, uncertain submissions never POST."""
+        # A sleeping Mac worker may have passed startup checks before cutover.
+        # Hold the shared side of install_stopped_deployment's migration lock
+        # through the scan. Read the schema in a fresh snapshot after locking.
+        with self.database.connect() as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+            if not conn.execute(
+                "SELECT pg_try_advisory_xact_lock_shared(729041,102) AS held"
+            ).fetchone()["held"]:
+                raise MigrationError("Local worker blocked by a migration")
+            if not conn.execute("""SELECT
+                to_regclass('product.cloud_run_outbox') IS NULL
+                AND to_regclass('product.cloud_run_deployment') IS NULL
+                AND NOT EXISTS (SELECT 1 FROM product.schema_migrations WHERE version >= '028')
+                AS local_schema""").fetchone()["local_schema"]:
+                raise MigrationError("Local worker requires the pre-cutover schema")
+            return await self._scan()
+
+    async def _scan(self):
         from app.product.worker import run_qualified
         from app.product.extraction_qualification import run_qualified_extraction
         from app.product.extraction_provider import ExtractionProviderError
@@ -437,6 +475,8 @@ class OperationalWorker:
                             validated = True
                         result = await self.tick()
                         active = result["active"]
+                    except MigrationError:
+                        raise  # A pre-cutover worker must stop even after a successful startup.
                     except Exception as exc:
                         # Configuration/binding errors still fail closed. A
                         # transient database connection failure at startup is

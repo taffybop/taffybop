@@ -7,6 +7,8 @@ uploads, automatic retries, or unbounded listing/deletion operations here.
 
 from __future__ import annotations
 
+import base64
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import re
@@ -23,6 +25,12 @@ _ENDPOINT = re.compile(r"https://[0-9a-f]{32}\.r2\.cloudflarestorage\.com")
 _BUCKET = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
 _PREFIX = re.compile(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*")
 _UNAVAILABLE = "remote artifact storage unavailable"
+
+
+@dataclass(frozen=True)
+class ArtifactPage:
+    artifacts: tuple[StoredArtifact, ...]
+    next_cursor: str | None
 
 
 def _status(exc: Exception, status: int, codes: set[str]) -> bool:
@@ -71,6 +79,7 @@ class R2ArtifactStore:
             if (not isinstance(value, str) or not value or len(value) > 4096
                     or any(character.isspace() or ord(character) < 32 for character in value)):
                 raise ValueError("R2 requires explicit server credentials")
+        self.endpoint_url = endpoint_url
         self.bucket = bucket
         self.prefix = prefix
         if client is None:
@@ -192,20 +201,59 @@ class R2ArtifactStore:
         return True
 
     def list_artifacts(self, *, limit: int) -> tuple[StoredArtifact, ...]:
-        """One bounded page for trusted GC; never paginate or delete here."""
+        """Legacy first-page scan. Keep its original clamping and SDK contract."""
         if type(limit) is not int or limit < 1:
             raise ValueError("artifact listing limit must be a positive integer")
-        maximum = min(limit, 1000)
+        return self._listing(min(limit, 1000), paged=False).artifacts
+
+    def list_artifacts_page(self, *, limit: int, cursor: str | None = None) -> ArtifactPage:
+        """One explicit, namespace-bound service page. Never loop or delete here.
+
+        Cursor values are internal scan positions, not authorization or an R2
+        snapshot. A page of unrelated keys can be empty with a next cursor.
+        """
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("artifact page size must be 1-1000")
+        return self._listing(limit, paged=True, cursor=cursor)
+
+    def _listing(self, maximum, *, paged, cursor=None):
         try:
-            response = self._client.list_objects_v2(
-                Bucket=self.bucket, Prefix=f"{self.prefix}/", MaxKeys=maximum,
-            )
+            namespace = hashlib.sha256(f"{self.endpoint_url}/{self.bucket}/{self.prefix}".encode()).digest()
+            params = dict(Bucket=self.bucket, Prefix=f"{self.prefix}/", MaxKeys=maximum)
+            previous = None
+            if cursor is not None:
+                if not isinstance(cursor, str) or not 1 <= len(cursor) <= 8192:
+                    raise ArtifactStorageError(_UNAVAILABLE)
+                raw = base64.b64decode(cursor, altchars=b"-_", validate=True)
+                if raw[:32] != namespace or base64.urlsafe_b64encode(raw).decode() != cursor:
+                    raise ArtifactStorageError(_UNAVAILABLE)
+                previous = raw[32:].decode("ascii")
+                if not 1 <= len(previous) <= 4096 or not previous.isprintable():
+                    raise ArtifactStorageError(_UNAVAILABLE)
+                params["ContinuationToken"] = previous
+            response = self._client.list_objects_v2(**params)
             contents = response.get("Contents", [])
             if not isinstance(contents, list) or len(contents) > maximum:
                 raise ArtifactStorageError(_UNAVAILABLE)
+            next_cursor = None
+            if paged:
+                truncated = response.get("IsTruncated")
+                token = response.get("NextContinuationToken")
+                if type(truncated) is not bool or (not truncated and token is not None):
+                    raise ArtifactStorageError(_UNAVAILABLE)
+                if truncated:
+                    if (not contents or not isinstance(token, str) or not 1 <= len(token) <= 4096
+                            or not token.isprintable() or token == previous):
+                        raise ArtifactStorageError(_UNAVAILABLE)
+                    next_cursor = base64.urlsafe_b64encode(namespace + token.encode("ascii")).decode()
             artifacts = []
+            seen = set()
             for item in contents:
                 key = item.get("Key")
+                if paged:
+                    if not isinstance(key, str) or not key.startswith(f"{self.prefix}/") or key in seen:
+                        raise ArtifactStorageError(_UNAVAILABLE)
+                    seen.add(key)
                 if not isinstance(key, str) or not key.startswith(f"{self.prefix}/"):
                     continue
                 name = key[len(self.prefix) + 1:]
@@ -219,6 +267,6 @@ class R2ArtifactStore:
                 if not isinstance(modified, datetime) or modified.utcoffset() is None:
                     raise ArtifactStorageError(_UNAVAILABLE)
                 artifacts.append(StoredArtifact(artifact_id=artifact_id, modified_at=modified))
-            return tuple(artifacts)
+            return ArtifactPage(tuple(artifacts), next_cursor)
         except Exception:
             raise ArtifactStorageError(_UNAVAILABLE) from None

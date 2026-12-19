@@ -240,13 +240,24 @@ def qualified_configuration(value,environ=None):
 
 async def run_qualified_extraction(database,storage_root,ledger_root,value,*,transport=None,environ=None):
     """Private one-attempt composition; no retry or implicit registration."""
+    def local_product():
+        from app.product.repository import ProductRepository
+        from app.product.retention import LocalDeletionLedger
+        from app.product.storage_configuration import create_artifact_store
+        storage,ledger=Path(storage_root),Path(ledger_root)
+        if not storage.is_absolute() or not ledger.is_absolute() or ".." in storage.parts or ".." in ledger.parts:
+            raise ExtractionTransportError()
+        return ProductRepository(database,create_artifact_store(storage),enforce_customer_quotas=True,
+            enforce_resource_limits=True,deletion_ledger=LocalDeletionLedger(ledger))
+    return await _run_qualified_extraction(database,value,product_factory=local_product,transport=transport,environ=environ)
+
+
+async def _run_qualified_extraction(database,value,*,product_factory,transport=None,environ=None,assert_ownership=None):
+    """Use the same durable claim, one-use permit and budget for both storage modes."""
     import httpx
     from app.product.extraction_provider import JSONChatExtractionProvider,build_request
     from app.product.extraction_repository import ExtractionRepository,StaleExtractionClaim
     from app.product.extraction_worker import ExtractionWorker
-    from app.product.repository import ProductRepository
-    from app.product.retention import LocalDeletionLedger
-    from app.product.storage_configuration import create_artifact_store
     value=validated_authorization(value)
     if transport is not None and not isinstance(transport,(httpx.MockTransport,httpx.AsyncHTTPTransport)):raise ExtractionTransportError()
     synthetic_for_mock=isinstance(transport,httpx.MockTransport)
@@ -256,20 +267,20 @@ async def run_qualified_extraction(database,storage_root,ledger_root,value,*,tra
             from app.product.extraction_provider_budget import provider_budget_ready
             if not provider_budget_ready(conn,value,synthetic_for_mock=synthetic_for_mock):return None
     configuration=qualified_configuration(value,environ)
-    storage_root,ledger_root=Path(storage_root),Path(ledger_root)
-    if not storage_root.is_absolute() or not ledger_root.is_absolute() or ".." in storage_root.parts or ".." in ledger_root.parts:
-        raise ExtractionTransportError()
-    product=ProductRepository(database,create_artifact_store(storage_root),enforce_customer_quotas=True,
-        enforce_resource_limits=True,deletion_ledger=LocalDeletionLedger(ledger_root))
+    product=product_factory()
     repository=ExtractionRepository(product,allowance=allowance,qualification=value)
     class BudgetedProvider(JSONChatExtractionProvider):
         async def extract(self,parsed,schema,settings):
+            if assert_ownership is not None:
+                assert_ownership()
             observation=await super().extract(parsed,schema,settings)
             from app.product.extraction_provider_budget import validate_reserved_observation
             return validate_reserved_observation(database,value,self.run_id,observation)
     # This factory is called by the worker only after its durable claim and
     # source checks. Production callers cannot attach a bool to bypass a permit.
     def compose(claim,parsed,schema):
+        if assert_ownership is not None:
+            assert_ownership()
         request=build_request(parsed,schema,claim.run.settings)
         from app.product.extraction_provider_budget import ExtractionProviderBudgetError
         try:
@@ -282,6 +293,8 @@ async def run_qualified_extraction(database,storage_root,ledger_root,value,*,tra
         provider.run_id=claim.run.id
         return provider
     try:
+        if assert_ownership is not None:
+            assert_ownership()
         return await ExtractionWorker(repository,None,provider_factory=compose).tick()
     except StaleExtractionClaim:
         return None  # Expired claims become uncertain; never redispatch.

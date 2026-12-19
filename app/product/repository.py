@@ -59,6 +59,8 @@ class ProductRepository:
         if enforce_resource_limits and deletion_ledger is None:
             raise ValueError("Resource enforcement requires an independent deletion ledger")
         local_root = storage.local_root
+        if local_root is not None and deletion_ledger is not None and not hasattr(deletion_ledger, "root"):
+            raise ValueError("Remote deletion controls require remote artifact storage")
         if deletion_ledger is not None and local_root is not None and (deletion_ledger.root == local_root
                 or deletion_ledger.root.is_relative_to(local_root)
                 or local_root.is_relative_to(deletion_ledger.root)):

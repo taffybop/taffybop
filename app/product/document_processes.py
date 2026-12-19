@@ -140,21 +140,24 @@ class DocumentProcessRepository:
                 row["id"], row["owner_key"], Jsonb(row["payload"])))
             return result.rowcount == 1
 
-    def advance(self, *, limit=25):
+    def advance(self, *, limit=25, process_id: UUID | None = None):
         if type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError("Invalid process batch")
+        if process_id is not None and not isinstance(process_id, UUID):
+            raise ValueError("Invalid process identity")
         with self.database.connect() as conn:
             rows = conn.execute("""SELECT p.* FROM product.document_processes p
                 JOIN product.documents d ON (d.owner_key,d.id)=(p.owner_key,p.document_id)
                 LEFT JOIN product.jobs j ON j.id=(p.payload->>'parse_job_id')::uuid
                 LEFT JOIN product.extractions e ON e.id=(p.payload->>'extraction_id')::uuid
                 WHERE p.payload->>'status' NOT IN ('succeeded','needs_review','failed')
+                AND (%s::uuid IS NULL OR p.id=%s)
                 AND NOT product.extraction_disconnect_resolved((p.payload->>'extraction_id')::uuid)
                 AND (p.payload->>'status'<>'submission_unknown'
                     OR d.state<>'active' OR d.expires_at<=clock_timestamp()
                     OR (p.payload->>'stage'='parse' AND j.payload->>'status'<>'submission_unknown')
                     OR (p.payload->>'stage'='extract' AND e.payload->>'status'<>'submission_unknown'))
-                ORDER BY (p.payload->>'created_at')::timestamptz,p.id LIMIT %s""", (limit,)).fetchall()
+                ORDER BY (p.payload->>'created_at')::timestamptz,p.id LIMIT %s""", (process_id, process_id, limit)).fetchall()
         changed = False
         for row in rows:
             try:

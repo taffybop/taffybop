@@ -92,7 +92,7 @@ def _standing_account(conn, evidence, authority, *, synthetic_for_mock=False, re
     from app.product.operational_policy import get_operational_policy
     policy = get_operational_policy(conn, evidence.operational_policy_id, provider="sarvam",
         credential_sha256=authority.credential_sha256, synthetic_for_mock=synthetic_for_mock,
-        require_active=require_active)
+        require_active=require_active, historical_at=None if require_active else authority.approved_at)
     if (evidence.account_reference != policy.account_reference or evidence.observed_at != policy.observed_at
             or evidence.valid_until != policy.valid_until
             or evidence.source_observation_sha256 != policy.account_evidence_sha256

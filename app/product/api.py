@@ -439,6 +439,7 @@ def configure_product_api(application: FastAPI, *, parse_admission: ParseAdmissi
     oidc = OIDCSettings.from_env() if os.environ.get("TAFFYBOP_PRODUCT_MODE") == "oidc" else None
     configuration = oidc or load_local_configuration()
     application.state.product_api_service = None
+    database = None
     if configuration is not None:
         database = Database.from_env()
         # Verify the installed schema read-only. A missing/drifted migration
@@ -458,6 +459,11 @@ def configure_product_api(application: FastAPI, *, parse_admission: ParseAdmissi
             load_provider_configuration(),
             parse_admission,
         )
+    mount_product_routes(application, oidc=oidc, database=database)
+
+
+def mount_product_routes(application: FastAPI, *, oidc: OIDCSettings | None, database: Database | None) -> None:
+    """Attach the same routes and security boundary to an already constructed service."""
     from app.product.template_api import router as templates_router
     from app.product.extraction_api import router as extraction_router
     from app.product.document_process_api import router as process_router

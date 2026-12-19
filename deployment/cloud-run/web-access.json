@@ -1,0 +1,18 @@
+{
+  "release": "05",
+  "platform": "linux/amd64",
+  "image_digest": "sha256:99fbcf169724b0ad4277092e14145f3e038dc7db3179899626891089ff524e9f",
+  "region": "asia-south1",
+  "api": {
+    "name": "taffybop-api",
+    "invoker": {"role": "roles/run.invoker", "members": ["allUsers"]},
+    "callback_path": "/auth/callback",
+    "logout_path": "/",
+    "protect_callback_query_in_request_logs": true
+  },
+  "worker": {"name": "taffybop-worker", "internal_only": true, "public_invoker": false},
+  "queue": "PAUSED",
+  "provider_activation": false,
+  "scheduler": false,
+  "change_dns": false
+}
