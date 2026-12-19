@@ -3,10 +3,14 @@ export type ProductMode = "fast" | "cost_effective" | "agentic";
 export interface ProductConfig {
   schema_version: "2.0";
   enabled: true;
-  identity_mode: "local_development";
+  identity_mode: "local_development" | "oidc";
   uploads_enabled: boolean;
-  parse_enabled: false;
-  disabled_reason: string;
+  parse_enabled: boolean;
+  parse_admission_enabled?: boolean;
+  parse_admission_mode?: "operational" | "staging" | "disabled";
+  parse_admission_modes?: ProductMode[];
+  parse_admission_reason?: string;
+  disabled_reason: string | null;
   default_mode: ProductMode;
   modes: { id: ProductMode; label: string }[];
 }
@@ -132,12 +136,26 @@ async function json(path: string, init: RequestInit = {}, options?: ProductReque
 }
 export async function getProductConfig(options?: ProductRequestOptions): Promise<ProductConfig> {
   const value = await json("/v2/config", {}, options);
-  if (!versioned(value) || value.enabled !== true || value.identity_mode !== "local_development"
-    || typeof value.uploads_enabled !== "boolean" || value.parse_enabled !== false || !text(value.disabled_reason)
+  if (!versioned(value) || value.enabled !== true || !["local_development", "oidc"].includes(String(value.identity_mode))
+    || typeof value.uploads_enabled !== "boolean" || typeof value.parse_enabled !== "boolean"
+    || !(value.disabled_reason === null || typeof value.disabled_reason === "string") || (!value.parse_enabled && !text(value.disabled_reason))
     || !mode(value.default_mode) || !Array.isArray(value.modes) || !value.modes.length
     || value.modes.some((entry) => !object(entry) || !mode(entry.id) || !text(entry.label))
     || new Set(value.modes.map((entry) => entry.id)).size !== value.modes.length
     || !value.modes.some((entry) => entry.id === value.default_mode)) invalid();
+  const admissionFields = ["parse_admission_enabled", "parse_admission_mode", "parse_admission_modes", "parse_admission_reason"];
+  const advertisedModes = value.modes;
+  if (admissionFields.some((field) => Object.hasOwn(value, field))) {
+    const admitted = value.parse_admission_modes;
+    if (typeof value.parse_admission_enabled !== "boolean"
+      || (value.parse_admission_enabled ? !["staging", "operational"].includes(String(value.parse_admission_mode)) : value.parse_admission_mode !== "disabled")
+      || (value.parse_admission_mode === "operational" && value.parse_enabled !== true)
+      || !text(value.parse_admission_reason) || !value.parse_admission_reason.trim()
+      || !Array.isArray(admitted) || admitted.some((entry) => !mode(entry)
+        || !advertisedModes.some((advertised) => advertised.id === entry))
+      || new Set(admitted).size !== admitted.length
+      || (value.parse_admission_enabled ? admitted.length === 0 : admitted.length !== 0)) invalid();
+  }
   return value as unknown as ProductConfig;
 }
 export async function listProductDocuments(cursor: string | null = null, options?: ProductRequestOptions): Promise<ProductDocumentList> {
@@ -168,10 +186,39 @@ export async function getProductJob(id: string, options?: ProductRequestOptions)
   if (!jobModel(value) || value.id !== id.toLowerCase()) invalid();
   return value;
 }
+export function productParsingModes(config: ProductConfig | null): ProductConfig["modes"] {
+  if (!config) return [];
+  if (config.parse_admission_mode === "operational") {
+    return config.parse_enabled && config.parse_admission_enabled
+      ? config.modes.filter((entry) => config.parse_admission_modes?.includes(entry.id)) : [];
+  }
+  if (config.parse_enabled === true) return config.modes;
+  if (config.parse_admission_enabled !== true || config.parse_admission_mode !== "staging") return [];
+  return config.modes.filter((entry) => config.parse_admission_modes?.includes(entry.id));
+}
+export function productParsingAvailable(config: ProductConfig | null, selectedMode: ProductMode): boolean {
+  return productParsingModes(config).some((entry) => entry.id === selectedMode);
+}
+export async function createProductParse(documentId: string, selectedMode: ProductMode, idempotencyKey: string, options?: ProductRequestOptions): Promise<ProductJob> {
+  const identity = resourcePath(documentId);
+  if (!mode(selectedMode) || !/^[A-Za-z0-9_-]{1,128}$/.test(idempotencyKey)) throw new ProductApiError("invalid_request", "Choose a supported parsing mode and request identifier.");
+  const { bytes, response } = await request(`/v2/documents/${identity}/parse`, {
+    method: "POST", headers: { accept: "application/json", "Content-Type": "application/json", "Idempotency-Key": idempotencyKey },
+    body: JSON.stringify({ mode: selectedMode }),
+  }, options, 1024 * 1024);
+  if (response.status !== 202) invalid();
+  let value: unknown;
+  try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { return invalid(); }
+  if (!jobModel(value) || value.document_id !== identity || value.settings.mode !== selectedMode) invalid();
+  return value;
+}
 export async function cancelProductJob(id: string, options?: ProductRequestOptions): Promise<ProductJob> {
   const value = await json(`/v2/jobs/${resourcePath(id)}/cancel`, { method: "POST" }, options);
   if (!jobModel(value) || value.id !== id.toLowerCase()) invalid();
   return value;
+}
+export async function deleteProductDocument(id: string, options?: ProductRequestOptions): Promise<void> {
+  await request(`/v2/documents/${resourcePath(id)}`, { method: "DELETE" }, options);
 }
 export async function getProductResult(id: string, options?: ProductRequestOptions): Promise<ProductResult> {
   const value = await json(`/v2/parse-results/${resourcePath(id)}`, {}, options);

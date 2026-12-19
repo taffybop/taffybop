@@ -492,9 +492,12 @@ function sha256Hex(bytes: Uint8Array): string {
     hash6 = (hash6 + g) >>> 0;
     hash7 = (hash7 + h) >>> 0;
   }
-  return [hash0, hash1, hash2, hash3, hash4, hash5, hash6, hash7]
-    .map((value) => value.toString(16).padStart(8, "0"))
-    .join("");
+  let result = "";
+  for (const word of [hash0, hash1, hash2, hash3, hash4, hash5, hash6, hash7]) {
+    result += HEX_BYTES[word >>> 24] + HEX_BYTES[(word >>> 16) & 0xff]
+      + HEX_BYTES[(word >>> 8) & 0xff] + HEX_BYTES[word & 0xff];
+  }
+  return result;
 }
 
 function float64Hex(value: number): string {

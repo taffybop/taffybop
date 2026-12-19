@@ -1,8 +1,8 @@
-"""PX1 persistent local library. No HTTP handler can submit provider work.
+"""Owned product resources and explicitly scoped queue admission.
 
-The worker is a separate, explicitly guarded process. This router exposes stored
-state only; successful captures without immutable simulation provenance remain
-unverified. Production authentication and live parsing are later gates.
+HTTP may stage customer-reserved jobs, but never dispatches provider work.
+The separate worker still requires its own finite provider authorization.
+Successful captures without immutable simulation provenance remain unverified.
 """
 
 from __future__ import annotations
@@ -10,9 +10,10 @@ from __future__ import annotations
 import asyncio
 import base64
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import sha256
 import json
+import os
 import time
 from typing import Annotated
 from urllib.parse import quote
@@ -20,7 +21,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from pydantic import ValidationError
+from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, field_validator, model_validator
 from python_multipart.exceptions import MultipartParseError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import UploadFile
@@ -31,27 +32,82 @@ from starlette.responses import JSONResponse
 from app.llamaparse_api import (
     MAX_BODY_BYTES, MAX_UPLOAD_BYTES, UPLOAD_TIMEOUT_SECONDS, _validate_file,
 )
-from app.product.contracts import DocumentList, ParseRequest
+from app.product.contracts import Contract, DocumentList, ParseRequest, ParseSettings
 from app.product.database import Database, MigrationError
 from app.product.lifecycle import WorkerRepository
 from app.product.local_identity import (
     LocalIdentity, LocalRequestDenied, load_local_configuration,
 )
 from app.product.provider_config import ProviderConfiguration, load_provider_configuration
-from app.product.repository import ProductRepository, ResourceNotFound
-from app.product.storage import LocalArtifactStore
+from app.product.repository import IdempotencyConflict, ProductRepository, ResourceNotFound
+from app.product.storage_configuration import create_artifact_store
+from app.product.auth import AuthenticationError, IdentityRepository, OIDCSettings, SessionIdentity
+from app.product.quotas import QuotaError, usage_summary
+from app.product.retention import LocalDeletionLedger, ResourceLimitError, resource_usage
 from app.services.llamaparse_client import LlamaParseError
 from app.upload_request import UploadCleanupRoute
 
 
 DISABLED_REASON = "Live parsing is unavailable until provider qualification and spending bounds are verified."
+STAGING_REASON = "Jobs can be queued for review. Provider execution requires separate authorization."
+
+
+class ParseAdmission(Contract):
+    """Server-injected queue scope; never a provider-spending authorization.
+
+    No environment flag or request field creates this scope. Each mode has one
+    immutable server-selected setting, and existing customer quotas bound the
+    resulting queue. Dispatch must separately register the exact queued jobs.
+    """
+
+    owners: Annotated[frozenset[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=200)]],
+                      Field(min_length=1, max_length=100)]
+    settings: Annotated[tuple[ParseSettings, ...], Field(min_length=1, max_length=3)]
+    expires_at: AwareDatetime
+
+    @field_validator("owners")
+    @classmethod
+    def valid_owners(cls, owners):
+        if any(not owner.isprintable() for owner in owners):
+            raise ValueError("Invalid server principal")
+        return owners
+
+    @model_validator(mode="after")
+    def one_setting_per_mode(self):
+        if len({setting.mode for setting in self.settings}) != len(self.settings):
+            raise ValueError("Each admitted mode must have one pinned setting")
+        return self
+
+    def eligible(self, owner: str) -> bool:
+        return owner in self.owners and datetime.now(timezone.utc) < self.expires_at
 
 
 @dataclass(frozen=True)
 class ProductAPIService:
-    identity: LocalIdentity
+    identity: LocalIdentity | SessionIdentity
     repository: ProductRepository
     configuration: ProviderConfiguration
+    parse_admission: ParseAdmission | None = None
+
+
+def _parse_admission(request: Request) -> ParseAdmission | None:
+    service = _service(request)
+    operational = _operational_runtime(request)
+    if operational is not None:
+        if not service.repository.enforce_customer_quotas:
+            return None
+        return operational.parse_admission(_owner(request))
+    admission = service.parse_admission
+    if (admission is None or not service.repository.enforce_customer_quotas
+            or not admission.eligible(_owner(request))):
+        return None
+    return admission
+
+
+def _operational_runtime(request: Request):
+    from app.product.operational_runtime import OperationalRuntime
+    value = getattr(request.app.state, "product_operational_runtime", None)
+    return value if isinstance(value, OperationalRuntime) else None
 
 
 def _error(status: int, code: str, message: str) -> JSONResponse:
@@ -88,9 +144,14 @@ class ProductBoundaryMiddleware:
         if service is None:
             return await _error(503, "product_unavailable", "The saved library is unavailable in this session.")(scope, receive, send)
         try:
-            scope["product_owner"] = service.identity.authorize(request)
+            from starlette.concurrency import run_in_threadpool
+            scope["product_owner"] = await run_in_threadpool(service.identity.authorize, request)
         except LocalRequestDenied:
             return await _error(403, "local_access_required", str(LocalRequestDenied()))(scope, receive, send)
+        except AuthenticationError as exc:
+            return await _error(exc.status, exc.code, str(exc))(scope, receive, send)
+        except Exception:
+            return await _error(503, "identity_unavailable", "Identity verification is temporarily unavailable.")(scope, receive, send)
         consumed = 0
         declared = request.headers.get("content-length")
         if declared is not None:
@@ -166,6 +227,12 @@ class ProductRoute(UploadCleanupRoute):
                 return await handle(request)
             except ResourceNotFound:
                 return _error(404, "resource_not_found", "Resource not found.")
+            except IdempotencyConflict:
+                return _error(409, "idempotency_conflict", "The idempotency key already identifies different parse input.")
+            except QuotaError as exc:
+                return _error(429, exc.code, exc.message)
+            except ResourceLimitError as exc:
+                return _error(409, exc.code, exc.message)
             except (RequestValidationError, ValidationError):
                 return _error(422, "invalid_request", "The request is invalid.")
             except LlamaParseError as exc:
@@ -181,11 +248,40 @@ router = APIRouter(prefix="/v2", tags=["product-local"], route_class=ProductRout
 @router.get("/config")
 def config(request: Request):
     configuration = _service(request).configuration
-    return {"schema_version": "2.0", "enabled": True, "identity_mode": "local_development",
-            "uploads_enabled": True, "parse_enabled": False, "disabled_reason": DISABLED_REASON,
-            "default_mode": configuration.default_settings.mode,
+    admission = _parse_admission(request)
+    operational = _operational_runtime(request)
+    normal = operational is not None
+    ready = normal and admission is not None
+    reason = None if ready else operational.parse_disabled_reason() if normal else DISABLED_REASON
+    identity_mode = "oidc" if isinstance(_service(request).identity, SessionIdentity) else "local_development"
+    return {"schema_version": "2.0", "enabled": True, "identity_mode": identity_mode,
+            "uploads_enabled": True, "parse_enabled": ready, "disabled_reason": reason,
+            "parse_admission_enabled": admission is not None,
+            "parse_admission_mode": "operational" if ready else "staging" if admission is not None else "disabled",
+            "parse_admission_modes": [setting.mode for setting in admission.settings] if admission is not None else [],
+            "parse_admission_reason": "Ready to parse." if ready else reason if normal else STAGING_REASON if admission is not None else DISABLED_REASON,
+            "templates_enabled": True, "extraction_enabled": normal,
+            "default_mode": "cost_effective" if normal else configuration.default_settings.mode,
             "modes": [{"id": "fast", "label": "Fast"}, {"id": "cost_effective", "label": "Cost-effective"},
                       {"id": "agentic", "label": "Agentic"}]}
+
+
+@router.get("/usage")
+def usage(request: Request):
+    database, owner = _service(request).repository.database, _owner(request)
+    return {**usage_summary(database, owner), "resources": resource_usage(database, owner),
+            **({"access_mode": "connected_providers"} if _operational_runtime(request) is not None else {})}
+
+
+@router.get("/account")
+def account(request: Request):
+    identity, owner = _service(request).identity, _owner(request)
+    result = {"schema_version": "2.0", "owner_id": owner,
+              "identity_mode": "oidc" if isinstance(identity, SessionIdentity) else "local_development",
+              "credential_kind": request.scope.get("product_auth_kind", "local_development")}
+    if isinstance(identity, SessionIdentity):
+        result["profile"] = identity.repository.profile(owner)
+    return result
 
 
 @router.post("/documents", status_code=201)
@@ -245,6 +341,15 @@ def get_document(document_id: UUID, request: Request):
     return _response(_service(request).repository.get_document(_owner(request), document_id))
 
 
+@router.delete("/documents/{document_id}", status_code=204)
+async def delete_document(document_id: UUID, request: Request):
+    if await request.body():
+        return _error(422, "invalid_request", "Deletion does not accept a request body.")
+    from starlette.concurrency import run_in_threadpool
+    await run_in_threadpool(_service(request).repository.delete_document, _owner(request), document_id)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/documents/{document_id}/jobs")
 def document_jobs(document_id: UUID, request: Request):
     rows = _service(request).repository.list_document_jobs(_owner(request), document_id)
@@ -256,10 +361,32 @@ def parse_document(document_id: UUID, body: ParseRequest, request: Request,
                    idempotency_key: Annotated[str, Header(min_length=1, max_length=128)]):
     if any(not 32 <= ord(char) <= 126 for char in idempotency_key):
         return _error(422, "invalid_request", "The request is invalid.")
-    _service(request).repository.get_document(_owner(request), document_id)
-    # Deliberately no enqueue or transport path. Simulations are created only
-    # by the separately allowlisted private runner, never ordinary user actions.
-    return _error(503, "live_parse_unavailable", DISABLED_REASON)
+    # Replays may expose completed job metadata; write scope alone is not read
+    # authority. Only trust scopes established by the identity middleware.
+    if (request.scope.get("product_auth_kind") == "api_key"
+            and not {"read", "write"} <= request.scope.get("product_scopes", frozenset())):
+        return _error(403, "insufficient_scope", "Parse submission requires read and write scopes.")
+    repository, owner = _service(request).repository, _owner(request)
+    document = repository.get_document(owner, document_id)
+    admission = _parse_admission(request)
+    if admission is None:
+        operational = _operational_runtime(request)
+        return _error(503, "live_parse_unavailable", operational.parse_disabled_reason() if operational else DISABLED_REASON)
+    settings = next((setting for setting in admission.settings if setting.mode == body.mode), None)
+    if settings is None:
+        return _error(422, "parse_mode_unavailable", "This parsing mode is not enabled for queue admission.")
+    if document.page_count > settings.max_pages:
+        return _error(422, "parse_page_limit", "This document exceeds the configured parsing page limit.")
+    operational = _operational_runtime(request)
+    if operational is not None:
+        # Exact validated document pages, not the upload ceiling, bound its cost.
+        settings = settings.model_copy(update={"max_pages": document.page_count})
+    # Job and customer reservation commit together. This does not create an
+    # allowance, provider execution, transport, or qualified spending record.
+    job = repository.enqueue_parse(owner, document_id, idempotency_key=idempotency_key, settings=settings)
+    if operational is not None:
+        operational.wake()
+    return _response(job, status=202, evidence=repository.job_evidence_kind(owner, job.id))
 
 
 @router.get("/jobs/{job_id}")
@@ -305,12 +432,16 @@ def missing_route(path: str = ""):
     return _error(404, "resource_not_found", "Resource not found.")
 
 
-def configure_product_api(application: FastAPI) -> None:
+def configure_product_api(application: FastAPI, *, parse_admission: ParseAdmission | None = None) -> None:
     """Freeze explicit server config; never migrate or acquire provider admission."""
-    configuration = load_local_configuration()
+    if parse_admission is not None:
+        parse_admission = ParseAdmission.model_validate(parse_admission.model_dump(mode="json"))
+    oidc = OIDCSettings.from_env() if os.environ.get("TAFFYBOP_PRODUCT_MODE") == "oidc" else None
+    configuration = oidc or load_local_configuration()
     application.state.product_api_service = None
+    database = None
     if configuration is not None:
-        database = Database(configuration.database_url)
+        database = Database.from_env()
         # Verify the installed schema read-only. A missing/drifted migration
         # prevents startup; HTTP imports never implicitly apply migrations.
         from pathlib import Path
@@ -320,8 +451,29 @@ def configure_product_api(application: FastAPI) -> None:
         if not expected or installed != expected:
             raise MigrationError("Apply and verify product migrations explicitly")
         application.state.product_api_service = ProductAPIService(
-            configuration.identity, ProductRepository(database, LocalArtifactStore(configuration.artifact_root)),
+            SessionIdentity(IdentityRepository(database), oidc.origin) if oidc else configuration.identity,
+            ProductRepository(database, create_artifact_store(configuration.artifact_root), enforce_customer_quotas=True,
+                enforce_resource_limits=bool(oidc) or os.environ.get("TAFFYBOP_ENFORCE_RESOURCE_LIMITS") == "true",
+                deletion_ledger=LocalDeletionLedger(oidc.deletion_ledger_root if oidc else
+                    Path(os.environ.get("TAFFYBOP_DELETION_LEDGER_ROOT", str(configuration.artifact_root.parent / "deletion-ledger"))))),
             load_provider_configuration(),
+            parse_admission,
         )
+    mount_product_routes(application, oidc=oidc, database=database)
+
+
+def mount_product_routes(application: FastAPI, *, oidc: OIDCSettings | None, database: Database | None) -> None:
+    """Attach the same routes and security boundary to an already constructed service."""
+    from app.product.template_api import router as templates_router
+    from app.product.extraction_api import router as extraction_router
+    from app.product.document_process_api import router as process_router
+    from app.product.auth_api import auth_router, key_router, configure_oidc
+    application.include_router(templates_router)
+    application.include_router(extraction_router)
+    application.include_router(process_router)
+    application.include_router(key_router)
+    application.include_router(auth_router)
     application.include_router(router)
     application.add_middleware(ProductBoundaryMiddleware)
+    if oidc:
+        configure_oidc(application, oidc, database)

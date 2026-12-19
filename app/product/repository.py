@@ -16,7 +16,7 @@ from psycopg.types.json import Jsonb
 
 from app.product.contracts import Artifact, Document, Job, ParseResult, ParseSettings, Usage
 from app.product.database import Database
-from app.product.storage import LocalArtifactStore
+from app.product.storage import ArtifactStore
 
 
 class ResourceNotFound(LookupError):
@@ -49,12 +49,29 @@ def _reject_json_constant(value: str):
 
 
 class ProductRepository:
-    def __init__(self, database: Database, storage: LocalArtifactStore):
+    def __init__(self, database: Database, storage: ArtifactStore, *, enforce_customer_quotas: bool = False,
+                 enforce_resource_limits: bool = False, deletion_ledger=None):
         self.database = database
         self.storage = storage
+        self.enforce_customer_quotas = enforce_customer_quotas
+        self.enforce_resource_limits = enforce_resource_limits
+        self.deletion_ledger = deletion_ledger
+        if enforce_resource_limits and deletion_ledger is None:
+            raise ValueError("Resource enforcement requires an independent deletion ledger")
+        local_root = storage.local_root
+        if local_root is not None and deletion_ledger is not None and not hasattr(deletion_ledger, "root"):
+            raise ValueError("Remote deletion controls require remote artifact storage")
+        if deletion_ledger is not None and local_root is not None and (deletion_ledger.root == local_root
+                or deletion_ledger.root.is_relative_to(local_root)
+                or local_root.is_relative_to(deletion_ledger.root)):
+            raise ValueError("Deletion ledger must be separate from artifact storage")
+        if deletion_ledger is not None:
+            from app.product.retention import bind_deletion_ledger
+            bind_deletion_ledger(database,deletion_ledger)
 
-    @staticmethod
-    def _document(conn, owner: str, document_id: UUID, *, lock: bool = False):
+    def _document(self, conn, owner: str, document_id: UUID, *, lock: bool = False):
+        if self.deletion_ledger is not None and self.deletion_ledger.get(document_id) is not None:
+            raise ResourceNotFound()
         row = conn.execute(
             """SELECT d.*, a.sha256, a.size_bytes, a.media_type
                FROM product.documents d JOIN product.artifacts a
@@ -93,6 +110,27 @@ class ProductRepository:
              artifact.size_bytes, artifact.media_type),
         )
 
+    def _write_artifact(self, conn, owner: str, document_id: UUID, artifact: Artifact, data: bytes):
+        # Terminal settlement may later lock this same owner even when storage
+        # caps are disabled. Keep owner -> artifact lock ordering in every mode.
+        conn.execute("SELECT 1 FROM product.owners WHERE owner_key=%s FOR UPDATE", (owner,))
+        if self.enforce_resource_limits:
+            from app.product.retention import admit_storage
+            admit_storage(conn, owner, artifact.size_bytes)
+        # Orphan collection shares this transaction lock, so an uncommitted
+        # durable publication cannot be mistaken for an abandoned object.
+        conn.execute("SELECT pg_advisory_xact_lock(729041, 110)")
+        self.storage.put(artifact.id, data)
+        try:
+            self._insert_artifact(conn, owner, document_id, artifact)
+        except BaseException:
+            # No COMMIT was attempted; the enclosing transaction rolls back.
+            try:
+                self.storage.delete(artifact.id)
+            except (OSError, RuntimeError):
+                pass
+            raise
+
     def create_document(self, owner: str, *, display_name: str, media_type: str,
                         data: bytes, page_count: int,
                         expires_at: datetime | None = None) -> Document:
@@ -101,23 +139,42 @@ class ProductRepository:
         # This trusted repository enforces the frozen metadata/size contracts.
         if not isinstance(data, bytes):
             raise TypeError("Document data must be bytes")
-        document = Document(
-            id=uuid4(), display_name=display_name, page_count=page_count,
-            created_at=datetime.now(timezone.utc), expires_at=expires_at,
-            source=Artifact(id=uuid4(), sha256=sha256(data).hexdigest(),
-                            size_bytes=len(data), media_type=media_type),
-        )
-        self.storage.put(document.source.id, data)
-        with self.database.connect() as conn:
-            conn.execute("INSERT INTO product.owners(owner_key) VALUES (%s) ON CONFLICT DO NOTHING", (owner,))
-            conn.execute(
-                """INSERT INTO product.documents
-                   (id,owner_key,display_name,page_count,created_at,expires_at,state,source_artifact_id)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (document.id, owner, document.display_name, page_count,
-                 document.created_at, expires_at, document.state, document.source.id),
-            )
-            self._insert_artifact(conn, owner, document.id, document.source)
+        document, published, work_complete = None, False, False
+        try:
+            with self.database.connect() as conn:
+                conn.execute("INSERT INTO product.owners(owner_key) VALUES (%s) ON CONFLICT DO NOTHING", (owner,))
+                if self.enforce_resource_limits:
+                    from app.product.retention import admit_storage
+                    from datetime import timedelta
+                    policy = admit_storage(conn, owner, len(data))
+                    now = conn.execute("SELECT clock_timestamp() AS now").fetchone()["now"]
+                    maximum_expiry = now + timedelta(days=policy.retention_days)
+                    expires_at = min(expires_at, maximum_expiry) if expires_at else maximum_expiry
+                document = Document(
+                    id=uuid4(), display_name=display_name, page_count=page_count,
+                    created_at=datetime.now(timezone.utc), expires_at=expires_at,
+                    source=Artifact(id=uuid4(), sha256=sha256(data).hexdigest(),
+                                    size_bytes=len(data), media_type=media_type),
+                )
+                self._write_artifact(conn, owner, document.id, document.source, data)
+                published = True
+                conn.execute(
+                    """INSERT INTO product.documents
+                       (id,owner_key,display_name,page_count,created_at,expires_at,state,source_artifact_id)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (document.id, owner, document.display_name, page_count,
+                     document.created_at, expires_at, document.state, document.source.id),
+                )
+                work_complete = True
+        except BaseException:
+            # A known body failure rolls the transaction back. An ambiguous
+            # COMMIT outcome must retain bytes for reconciliation/orphan GC.
+            if published and not work_complete:
+                try:
+                    self.storage.delete(document.source.id)
+                except (OSError, RuntimeError):
+                    pass
+            raise
         return document
 
     def get_document(self, owner: str, document_id: UUID) -> Document:
@@ -147,7 +204,8 @@ class ProductRepository:
                    AND (d.expires_at IS NULL OR d.expires_at > clock_timestamp())"""
                 + cursor_clause + " ORDER BY d.created_at DESC, d.id DESC LIMIT %s", params,
             ).fetchall()
-            return tuple(self._document_model(row) for row in rows)
+            return tuple(self._document_model(row) for row in rows if self.deletion_ledger is None
+                         or self.deletion_ledger.get(row["id"]) is None)
 
     def enqueue_parse(self, owner: str, document_id: UUID, *, idempotency_key: str,
                       settings: ParseSettings, usage: Usage | None = None) -> Job:
@@ -162,6 +220,7 @@ class ProductRepository:
         job = Job(id=uuid4(), document_id=document_id, status="queued", settings=settings,
                   created_at=now, updated_at=now, usage=usage or Usage())
         with self.database.connect() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(729041, 103)")
             document = self._document(conn, owner, document_id, lock=True)
             if document["page_count"] > settings.max_pages:
                 raise ValueError("Document exceeds configured page limit")
@@ -172,6 +231,9 @@ class ProductRepository:
                 (job.id, owner, document_id, idempotency_key, _json(job)),
             ).fetchone()
             if inserted:
+                if self.enforce_customer_quotas:
+                    from app.product.quotas import reserve_parse
+                    reserve_parse(conn, owner, job, document["page_count"])
                 return job
             existing = Job.model_validate(conn.execute(
                 "SELECT payload FROM product.jobs WHERE owner_key=%s AND idempotency_key=%s",
@@ -233,8 +295,7 @@ class ProductRepository:
                 return result
             if job.status in {"succeeded", "failed", "cancelled", "submission_unknown"}:
                 raise PersistenceConflict("Job is not eligible for successful capture")
-            self.storage.put(result.raw.id, raw)
-            self._insert_artifact(conn, owner, result.document_id, result.raw)
+            self._write_artifact(conn, owner, result.document_id, result.raw, raw)
             conn.execute(
                 """INSERT INTO product.parse_results
                    (id,owner_key,document_id,job_id,raw_artifact_id,payload) VALUES (%s,%s,%s,%s,%s,%s)""",
@@ -248,6 +309,8 @@ class ProductRepository:
             })
             conn.execute("UPDATE product.jobs SET result_id=%s,raw_artifact_id=%s,payload=%s WHERE id=%s",
                          (result.id, result.raw.id, _json(completed), job.id))
+            from app.product.quotas import settle_parse
+            settle_parse(conn, completed)
         return result
 
     def get_parse_result(self, owner: str, result_id: UUID) -> ParseResult:
@@ -329,6 +392,14 @@ class ProductRepository:
 
     def delete_document(self, owner: str, document_id: UUID) -> None:
         with self.database.connect() as conn:
-            self._document(conn, _owner(owner), document_id, lock=True)
-            conn.execute("UPDATE product.documents SET state='deleted',deleted_at=clock_timestamp() WHERE id=%s",
-                         (document_id,))
+            conn.execute("SELECT pg_advisory_xact_lock(729041, 103)")
+            owner = _owner(owner)
+            if self.deletion_ledger is not None:
+                row = conn.execute("SELECT * FROM product.documents WHERE owner_key=%s AND id=%s FOR UPDATE", (owner,document_id)).fetchone()
+                if row is None:
+                    raise ResourceNotFound()
+                from app.product.retention import revoke_document
+                revoke_document(conn, self.deletion_ledger, row, reason="deleted")
+            else:
+                self._document(conn, owner, document_id, lock=True)
+                conn.execute("UPDATE product.documents SET state='deleted',deleted_at=clock_timestamp() WHERE id=%s", (document_id,))

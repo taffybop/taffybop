@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import { headers } from "next/headers";
 import "./globals.css";
 
-const title = "TaffyBop — Parse documents";
+const title = "TaffyBop — Documents, made useful.";
 const description =
-  "Parse PDFs and images with three LlamaParse modes. Inspect and download the original result.";
+  "Turn documents into structured data with reusable templates, source review and downloadable results.";
 
 export async function generateMetadata(): Promise<Metadata> {
   const requestHeaders = await headers();

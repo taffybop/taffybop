@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import os
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -71,8 +72,10 @@ def create_app() -> FastAPI:
         **application_options,
     )
     register_exception_handlers(application)
-    application.include_router(router)
-    application.include_router(llamaparse_router)
+    # Hosted identity must not expose the anonymous compatibility submitters.
+    if os.environ.get("TAFFYBOP_PRODUCT_MODE") != "oidc":
+        application.include_router(router)
+        application.include_router(llamaparse_router)
     configure_product_api(application)
     register_public_routes(application)
     max_body_bytes, max_concurrent, upload_timeout = parser_public_resource_limits()
