@@ -21,6 +21,10 @@ _TRIGGERS = {
     ("cloud_provider_windows", "cloud_provider_window_valid"),
     ("cloud_provider_windows", "cloud_provider_window_immutable"),
     ("operational_provider_reservations", "cloud_provider_reservation_limit"),
+    ("cloud_domain_transitions", "cloud_domain_history_immutable"),
+    ("cloud_domain_transitions", "cloud_domain_transition_valid"),
+    ("cloud_domain_transitions", "cloud_domain_transition_applied"),
+    ("cloud_run_deployment", "cloud_domain_pin_guard"),
 }
 
 
@@ -31,7 +35,7 @@ class CloudStateError(RuntimeError):
 
 def migration_files():
     paths = [p for folder in (_LOCAL_SQL, _CLOUD_SQL) for p in sorted(folder.glob("[0-9][0-9][0-9]_*.sql"))]
-    if [p.name[:3] for p in paths] != [f"{i:03}" for i in range(1, 31)]:
+    if [p.name[:3] for p in paths] != [f"{i:03}" for i in range(1, 32)]:
         raise CloudStateError()
     return paths
 

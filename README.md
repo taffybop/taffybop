@@ -1,6 +1,13 @@
 # TaffyBop Cloud Run release
 
-This branch contains the complete image build context for the web API and the private worker. The same Linux AMD64 image serves both roles. Release 05 was originally deployed privately from a local snapshot. Its Git baseline preserves the exact 321 source files and hashes for comparison before browser access. This branch does not change the static preview.
+Release 06 prepares the public workspace at `https://app.taffybop.io`. The same Linux AMD64 image serves the web API and the private processing worker. The Cloudflare Worker in `deployment/edge` runs separately and receives no provider or database credentials. The public homepage on Render has its own branch. The release 05 web-access policy here is historical and must not be applied to this release.
+
+## Custom domain checks
+
+- Verify the Git export before building or publishing either service. Run `node --test deployment/edge/worker.test.mjs` and `python -B -m pytest -c /dev/null -p no:cacheprovider deployment/edge/test_ingress.py` from a clean copy with the test dependencies installed.
+- The browser origin is the app hostname. The upstream Host is the pinned Google hostname. The route hint only distinguishes old bookmarks from proxied requests. It confers no permissions. Match Auth0 callback and logout URLs exactly, retain the existing fallback URLs and confirm callback query logging stays excluded.
+- Preserve all prior migration hashes. Drain work, verify the snapshot, and record the exact source, target and fallback configuration digests before the one-time 031 change. Both successor configurations require the new image. The old image cannot boot against schema 031. Never reset spending windows, unknown-submission reservations or the ledger.
+- Verify the private worker, public readiness, real login and logout, session isolation and the absence of cached private responses before promoting links from the homepage. Keep the prior site available until those checks pass.
 
 ## Release procedure
 

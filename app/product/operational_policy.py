@@ -164,7 +164,7 @@ def _hosted_window(conn, original, fingerprint, *, historical_at=None):
     # Local databases stop at 027. Only 030 provides this append-only extension.
     if not conn.execute("SELECT to_regclass('product.cloud_provider_windows') IS NOT NULL AS present").fetchone()["present"]:
         return original
-    row = conn.execute("""SELECT w.*, d.active AND d.config_sha256=w.config_sha256 AS bound
+    row = conn.execute("""SELECT w.*, product.cloud_window_bound(w,d) AS bound
         FROM product.cloud_provider_windows w LEFT JOIN product.cloud_run_deployment d ON d.singleton
         WHERE w.policy_id=%s AND (%s::timestamptz IS NULL
             OR (w.starts_at<=%s::timestamptz AND w.valid_until>%s::timestamptz))

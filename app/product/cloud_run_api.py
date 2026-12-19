@@ -52,6 +52,10 @@ _HEADERS = frozenset({
 })
 
 
+_APP_ORIGIN = "https://app.taffybop.io"
+_MANAGED_HOST = b"taffybop-api-1061605672294.asia-south1.run.app"
+
+
 class CloudIngress:
     """Single managed TLS origin. Never trust caller-supplied proxy metadata."""
 
@@ -59,6 +63,9 @@ class CloudIngress:
         self.app = app
         self.hostname = urlsplit(origin).hostname
         self.host = self.hostname.encode("ascii")
+        # Cloudflare connects to the managed TLS endpoint. Only the reviewed
+        # public origin determines the internal Host, OAuth redirects and CSRF.
+        self.transport_host = _MANAGED_HOST if origin == _APP_ORIGIN else self.host
         self.guard = guard
 
     async def __call__(self, scope, receive, send):
@@ -70,8 +77,22 @@ class CloudIngress:
 
         headers = [(name.lower(), value) for name, value in scope["headers"]]
         hosts = [value for name, value in headers if name == b"host"]
-        if hosts not in ([self.host], [self.host + b":443"]):
+        if hosts not in ([self.transport_host], [self.transport_host + b":443"]):
             return await reject(421)
+        if self.transport_host != self.host and scope["path"] != "/readyz":
+            # Routing hint only, never authentication. A visitor following an
+            # old bookmark should start a fresh session on the canonical host.
+            # Never redirect a callback, credentials, query string or body.
+            hint = [v for k, v in headers if k == b"x-taffybop-route"]
+            if hint != [self.host]:
+                if (not hint and scope["method"] in ("GET", "HEAD")
+                        and scope["path"] in ("/", "/sign-in", "/sign-up", "/documents", "/extract", "/account")):
+                    await Response(status_code=302, headers={
+                        "Location": _APP_ORIGIN + scope["path"],
+                        "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                    })(scope, receive, send)
+                    return
+                return await reject(421)
         lengths = [value for name, value in headers if name == b"content-length"]
         if lengths and (len(lengths) != 1 or len(lengths[0]) > 20 or not lengths[0].isdigit()
                         or any(name == b"transfer-encoding" for name, _ in headers)):
